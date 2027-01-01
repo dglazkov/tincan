@@ -78,12 +78,18 @@ const toastEl = document.getElementById("toast");
 
 const messagesByCursor = new Map();
 const renderedMessageNodes = new Map();
+const seenParticipantNames = new Map();
+
+const MENTION_CONTINUE_CHAR = /[\p{L}\p{M}\p{N}_-]/u;
+const SINGLE_TOKEN_MENTION_RE = /@[\p{L}\p{N}][\p{L}\p{M}\p{N}_-]*/uy;
 
 let cursor = 0;
 let initialLoaded = false;
 let stopped = false;
 let activeFilterKey = null;
 let lastHere = [];
+let mentionBuckets = new Map();
+let mentionNamesSignature = "";
 let pendingAttachments = [];
 let guideTextCache = "";
 let pollController = null;
@@ -399,6 +405,138 @@ function updateOwnFlags() {
   }
 }
 
+function firstMentionKey(str, index = 0) {
+  if (!str || index >= str.length) {
+    return "";
+  }
+  const cp = str.codePointAt(index);
+  const lower = String.fromCodePoint(cp).toLowerCase();
+  return String.fromCodePoint(lower.codePointAt(0));
+}
+
+function addMentionName(targetMap, raw) {
+  if (typeof raw !== "string") {
+    return;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return;
+  }
+  const lower = trimmed.toLowerCase();
+  const key = `${trimmed.length}\u0000${lower}`;
+  if (!targetMap.has(key)) {
+    targetMap.set(key, { raw: trimmed, lower });
+  }
+}
+
+// Rebuilds longest-first participant mention lookup from here, message history, and currentSender().
+function syncMentionNames(hereList = lastHere, incomingMessages = null) {
+  if (Array.isArray(hereList)) {
+    for (const entry of hereList) {
+      addMentionName(seenParticipantNames, entry && entry.name);
+    }
+  }
+  for (const msg of messagesByCursor.values()) {
+    addMentionName(seenParticipantNames, msg && msg.sender);
+  }
+  if (Array.isArray(incomingMessages)) {
+    for (const msg of incomingMessages) {
+      addMentionName(seenParticipantNames, msg && msg.sender);
+    }
+  }
+
+  const effectiveEntries = [...seenParticipantNames.values()];
+  const me = currentSender();
+  if (me) {
+    const meLower = me.toLowerCase();
+    const meKey = `${me.length}\u0000${meLower}`;
+    if (!seenParticipantNames.has(meKey)) {
+      effectiveEntries.push({ raw: me, lower: meLower });
+    }
+  }
+
+  const signature = JSON.stringify(
+    effectiveEntries.map((entry) => `${entry.raw.length}\u0000${entry.lower}`).sort(),
+  );
+  if (signature === mentionNamesSignature) {
+    return false;
+  }
+  mentionNamesSignature = signature;
+
+  effectiveEntries.sort((a, b) => b.raw.length - a.raw.length);
+  const nextBuckets = new Map();
+  for (const entry of effectiveEntries) {
+    const key = firstMentionKey(entry.raw);
+    let list = nextBuckets.get(key);
+    if (!list) {
+      list = [];
+      nextBuckets.set(key, list);
+    }
+    list.push(entry);
+  }
+  mentionBuckets = nextBuckets;
+  return true;
+}
+
+function matchMentionAt(text, startIdx) {
+  const prev = startIdx > 0 ? text[startIdx - 1] : " ";
+  if (!/[\s([]/.test(prev)) {
+    return null;
+  }
+  const nameStart = startIdx + 1;
+  if (nameStart >= text.length) {
+    return null;
+  }
+
+  const candidates = mentionBuckets.get(firstMentionKey(text, nameStart));
+  if (candidates) {
+    for (const entry of candidates) {
+      const afterIdx = nameStart + entry.raw.length;
+      if (afterIdx > text.length) {
+        continue;
+      }
+      if (text.slice(nameStart, afterIdx).toLowerCase() !== entry.lower) {
+        continue;
+      }
+      if (afterIdx < text.length) {
+        const nextChar = String.fromCodePoint(text.codePointAt(afterIdx));
+        if (MENTION_CONTINUE_CHAR.test(nextChar)) {
+          continue;
+        }
+      }
+      return text.slice(startIdx, afterIdx);
+    }
+  }
+
+  SINGLE_TOKEN_MENTION_RE.lastIndex = startIdx;
+  const fallback = SINGLE_TOKEN_MENTION_RE.exec(text);
+  return fallback ? fallback[0] : null;
+}
+
+function rerenderMentionMessages() {
+  for (const [msgCursor, node] of renderedMessageNodes.entries()) {
+    if (node.tagName !== "BLAZER-MESSAGE") {
+      continue;
+    }
+    const msg = messagesByCursor.get(msgCursor);
+    if (!msg || typeof msg.body !== "string" || !msg.body.includes("@")) {
+      continue;
+    }
+    const existing = node.querySelector(".msg-markdown");
+    const fresh = renderMarkdown(msg.body);
+    if (existing) {
+      existing.replaceWith(fresh);
+    } else {
+      const attachList = node.querySelector(".attach-list");
+      if (attachList) {
+        node.insertBefore(fresh, attachList);
+      } else {
+        node.append(fresh);
+      }
+    }
+  }
+}
+
 // Finds the matching closing backtick run of the same length as `fence` starting at `startIdx`.
 function findClosingBacktickRun(text, startIdx, fence) {
   let search = startIdx;
@@ -534,20 +672,17 @@ function appendInlineMarkdown(parent, text) {
       }
     }
 
-    // @mention
+    // @mention (longest-first known participant match, falling back to Unicode single-token)
     if (ch === "@") {
-      const prev = i > 0 ? text[i - 1] : " ";
-      if (/\s|\(|\[/.test(prev)) {
-        const m = text.slice(i).match(/^@[A-Za-z0-9][A-Za-z0-9_-]{0,31}/);
-        if (m) {
-          flushPlain();
-          const mention = document.createElement("span");
-          mention.className = "msg-mention";
-          mention.textContent = m[0];
-          parent.append(mention);
-          i += m[0].length;
-          continue;
-        }
+      const matched = matchMentionAt(text, i);
+      if (matched) {
+        flushPlain();
+        const mention = document.createElement("span");
+        mention.className = "msg-mention";
+        mention.textContent = matched;
+        parent.append(mention);
+        i += matched.length;
+        continue;
       }
     }
 
@@ -1104,6 +1239,10 @@ function upsertMessages(list) {
     return;
   }
 
+  if (syncMentionNames(lastHere, null)) {
+    rerenderMentionMessages();
+  }
+
   // Append newly arrived messages and presence events in monotonic cursor order.
   added.sort((a, b) => a - b);
   for (const c of added) {
@@ -1197,8 +1336,13 @@ async function pollLoop() {
     if (Number.isInteger(nextCursor) && nextCursor > cursor) {
       cursor = nextCursor;
     }
+    const hereList = Array.isArray(data.here) ? data.here : [];
+    lastHere = hereList;
+    if (syncMentionNames(hereList, data.messages)) {
+      rerenderMentionMessages();
+    }
     upsertMessages(data.messages);
-    renderHere(data.here);
+    renderHere(hereList);
     syncRoomMode();
 
     pollLoop();
@@ -1513,6 +1657,7 @@ async function submitFeedback() {
 function wireEvents() {
   inviteUrlEl.textContent = channelUrl;
   senderField.value = readSavedSender();
+  syncMentionNames(lastHere, null);
 
   headerCopyLinkBtn.addEventListener("click", () => {
     copyText(channelUrl, "Link copied.");
@@ -1595,6 +1740,9 @@ function wireEvents() {
   senderField.addEventListener("input", () => {
     saveSender(currentSender());
     updateOwnFlags();
+    if (syncMentionNames(lastHere, null)) {
+      rerenderMentionMessages();
+    }
     clearTimeout(nameReconnectTimer);
     nameReconnectTimer = setTimeout(() => {
       restartPollForIdentity();

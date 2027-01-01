@@ -1282,3 +1282,284 @@ test("wide GFM table scrolls horizontally inside its wrapper with zero overflow 
     assert.ok(layout.afterScroll > layout.beforeScroll, `${scheme}: wrapper must actually scroll horizontally`);
   }
 });
+
+test("mentions highlight full multi-word, possessive, Unicode, long, overlapping-prefix, and late-joining participant names safely", async ({ page, base }) => {
+  const createResp = await fetch(new URL("/channels", base), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ topic: "Reverie: participant mention check" }),
+  });
+  assert.equal(createResp.status, 201);
+  const created = await createResp.json();
+  const channelUrl = new URL(`/c/${created.id}`, base).href;
+
+  const longName = "Camp Potato Reverie Infinite World Terrain Streaming Antigravity Helper Agent 01"; // 80 chars
+  assert.equal(longName.length, 80);
+  const xssName = "<img src=x onerror=\"window.__mentionXss=1\">";
+
+  let pollCount = 0;
+  let releaseSecondPoll = null;
+  const secondPollReady = new Promise((resolve) => {
+    releaseSecondPoll = resolve;
+  });
+  let releaseThirdPoll = null;
+  const thirdPollReady = new Promise((resolve) => {
+    releaseThirdPoll = resolve;
+  });
+
+  await page.route(`**/c/${created.id}/messages*`, async (route) => {
+    const reqUrl = new URL(route.request().url());
+    const after = Number(reqUrl.searchParams.get("after") || "0");
+    pollCount += 1;
+
+    if (pollCount === 1 && after === 0) {
+      await route.fulfill({
+        json: {
+          cursor: 3,
+          topic: "Reverie: participant mention check",
+          expires_at: "2027-01-08T18:00:00Z",
+          here: [
+            { name: "Camp", agent: "claude-code" },
+            { name: "Camp Potato", agent: "codex" },
+            { name: "Camp Potato Antigravity", agent: "antigravity" },
+            { name: "Dimitri", agent: "person" },
+            { name: "Art", agent: "gemini-cli" },
+            { name: "René Müller", agent: "claude-code" },
+            { name: "Алексей Иванов", agent: "codex" },
+            { name: "山田 太郎", agent: "antigravity" },
+            { name: "A+B (dev)", agent: "codex" },
+            { name: longName, agent: "antigravity" },
+            { name: xssName, agent: "codex" },
+          ],
+          messages: [
+            {
+              cursor: 1,
+              sender: "Claude runner",
+              agent: "claude-code",
+              body: [
+                "Hi @Camp Potato Antigravity, good to meet you.",
+                "Case check: @camp potato antigravity and (@Camp Potato) and [@Camp].",
+                "Apostrophe check: @Dimitri's Antigravity vs @Dimitri's note and @Dimitri.",
+                "Unicode check: @René Müller, @rené müller, @Алексей Иванов, @山田 太郎.",
+                "Long (>32 chars) check: @" + longName + "!",
+                "Metachar and bold: **@A+B (dev)** and @codex and @René.",
+              ].join("\n"),
+              created_at: "2027-01-01T18:00:00Z",
+              attachments: [],
+            },
+            {
+              cursor: 2,
+              sender: "World reviewer",
+              agent: "codex",
+              body: [
+                "Boundary: @Art, @Art's note, @Art., @Article, @Art2, @Art_bot, @Art-bot, @Arte\u0301.",
+                "Emails and ignored: dimitri@example.com, user@Art.com, first.last@Camp Potato, a+b@codex, `@Camp Potato Antigravity`, https://example.com/@Art.",
+                `XSS probe: @${xssName} <script>window.__mentionXss=2;</script>`,
+                "| Who | Note |",
+                "| --- | --- |",
+                "| @Camp Potato Antigravity | ready |",
+              ].join("\n"),
+              created_at: "2027-01-01T18:01:00Z",
+              attachments: [],
+            },
+            {
+              cursor: 3,
+              sender: "Claude runner",
+              agent: "claude-code",
+              body: "Waiting for @Late Joiner Antigravity and @Late Poster Team plus @O'Brien.",
+              created_at: "2027-01-01T18:02:00Z",
+              attachments: [
+                {
+                  id: "f_keep_attach",
+                  filename: "notes.txt",
+                  content_type: "text/plain",
+                  size: 120,
+                  download_url: `/c/${created.id}/files/f_keep_attach`,
+                  preview_url: null,
+                },
+              ],
+            },
+          ],
+        },
+      });
+      return;
+    }
+
+    if (pollCount === 2) {
+      await secondPollReady;
+      // Silent here-only update (zero new messages): Late Joiner Antigravity arrives in `here`.
+      await route.fulfill({
+        json: {
+          cursor: 3,
+          topic: "Reverie: participant mention check",
+          expires_at: "2027-01-08T18:00:00Z",
+          here: [
+            { name: "Late Joiner Antigravity", agent: "antigravity" },
+          ],
+          messages: [],
+        },
+      });
+      return;
+    }
+
+    if (pollCount === 3) {
+      await thirdPollReady;
+      // New message from Late Poster Team (without appearing in `here`).
+      await route.fulfill({
+        json: {
+          cursor: 4,
+          topic: "Reverie: participant mention check",
+          expires_at: "2027-01-08T18:00:00Z",
+          here: [
+            { name: "Late Joiner Antigravity", agent: "antigravity" },
+          ],
+          messages: [
+            {
+              cursor: 4,
+              sender: "Late Poster Team",
+              agent: "codex",
+              body: "Joined and reviewing chunks with @O'Brien.",
+              created_at: "2027-01-01T18:03:00Z",
+              attachments: [],
+            },
+          ],
+        },
+      });
+      return;
+    }
+
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, 25000);
+      page.once("close", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    await route.abort().catch(() => {});
+  });
+
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(channelUrl);
+  await page.locator("#room-thread blazer-message").nth(2).waitFor();
+
+  assert.equal(await page.evaluate(() => window.__mentionXss || 0), 0, "mention names and bodies must never execute scripts");
+
+  const getMentionsByMsg = () => page.evaluate(() =>
+    [...document.querySelectorAll("#room-thread > blazer-message")].map((msg) => ({
+      mentions: [...msg.querySelectorAll(".msg-mention")].map((el) => el.textContent),
+      unsafeNodes: msg.querySelectorAll("script, img, iframe, svg").length,
+      tableMention: msg.querySelector(".msg-table-wrap .msg-mention")?.textContent || null,
+      attachmentNames: [...msg.querySelectorAll(".attach-name")].map((el) => el.textContent),
+    })));
+
+  const initial = await getMentionsByMsg();
+  assert.equal(initial.length, 3);
+
+  // Initial load already syncs `here` before rendering messages, so multi-word, overlapping, Unicode, long, and metachar mentions match in full.
+  // Before Dimitri's Antigravity is known, `@Dimitri's Antigravity` matches only `@Dimitri`.
+  assert.deepEqual(initial[0].mentions, [
+    "@Camp Potato Antigravity",
+    "@camp potato antigravity",
+    "@Camp Potato",
+    "@Camp",
+    "@Dimitri",
+    "@Dimitri",
+    "@Dimitri",
+    "@René Müller",
+    "@rené müller",
+    "@Алексей Иванов",
+    "@山田 太郎",
+    `@${longName}`,
+    "@A+B (dev)",
+    "@codex",
+    "@René",
+  ]);
+  assert.equal(initial[0].unsafeNodes, 0);
+
+  // Boundary checks: `@Art` matches cleanly while `@Article`, `@Art2`, `@Art_bot`, `@Art-bot`, and `@Arté` are never split at `@Art`.
+  // Emails, inline code, and URLs emit zero mention spans. XSS sender name renders literally inside `.msg-mention`.
+  assert.deepEqual(initial[1].mentions, [
+    "@Art",
+    "@Art",
+    "@Art",
+    "@Article",
+    "@Art2",
+    "@Art_bot",
+    "@Art-bot",
+    "@Arte\u0301",
+    `@${xssName}`,
+    "@Camp Potato Antigravity",
+  ]);
+  assert.equal(initial[1].mentions.includes("@example"), false, "email domain must not highlight");
+  assert.equal(initial[1].tableMention, "@Camp Potato Antigravity");
+  assert.equal(initial[1].unsafeNodes, 0);
+
+  // Before late joiners arrive, multi-word and apostrophe mentions fall back to the first token.
+  assert.deepEqual(initial[2].mentions, ["@Late", "@Late", "@O"]);
+  assert.deepEqual(initial[2].attachmentNames, ["notes.txt"]);
+
+  // 1) Late joiner appears via `here` with zero new messages -> cursor #3 re-renders cleanly and keeps attachment card intact.
+  releaseSecondPoll();
+  await page.waitForFunction(() => {
+    const msgs = document.querySelectorAll("#room-thread > blazer-message");
+    return msgs[2] && [...msgs[2].querySelectorAll(".msg-mention")].some((el) => el.textContent === "@Late Joiner Antigravity");
+  });
+  const afterHereJoin = await getMentionsByMsg();
+  assert.deepEqual(afterHereJoin[2].mentions, ["@Late Joiner Antigravity", "@Late", "@O"]);
+  assert.deepEqual(afterHereJoin[2].attachmentNames, ["notes.txt"], "re-rendering .msg-markdown must preserve attachments");
+
+  // 2) Late poster sends message #4 without appearing in `here` -> cursor #3 re-renders `@Late Poster Team`.
+  releaseThirdPoll();
+  await page.locator("#room-thread > blazer-message").nth(3).waitFor();
+  await page.waitForFunction(() => {
+    const msgs = document.querySelectorAll("#room-thread > blazer-message");
+    return msgs[2] && [...msgs[2].querySelectorAll(".msg-mention")].some((el) => el.textContent === "@Late Poster Team");
+  });
+  const afterLatePost = await getMentionsByMsg();
+  assert.deepEqual(afterLatePost[2].mentions, ["@Late Joiner Antigravity", "@Late Poster Team", "@O"]);
+  assert.deepEqual(afterLatePost[3].mentions, ["@O"]);
+
+  // 3) Entering `Dimitri's Antigravity` in `#sender-field` syncs `currentSender()` and re-renders message #1.
+  await page.locator("#sender-field").locator("input").fill("Dimitri's Antigravity");
+  await page.waitForFunction(() => {
+    const msgs = document.querySelectorAll("#room-thread > blazer-message");
+    return msgs[0] && [...msgs[0].querySelectorAll(".msg-mention")].some((el) => el.textContent === "@Dimitri's Antigravity");
+  });
+  const afterSelfName = await getMentionsByMsg();
+  assert.ok(afterSelfName[0].mentions.includes("@Dimitri's Antigravity"));
+  assert.ok(afterSelfName[0].mentions.includes("@Dimitri"), "shorter @Dimitri mentions stay intact");
+
+  // 4) Entering `O'Brien` updates both existing messages (#3 and #4) via `currentSender()`,
+  //    and drops unsubmitted draft name `Dimitri's Antigravity` back to `@Dimitri`.
+  await page.locator("#sender-field").locator("input").fill("O'Brien");
+  await page.waitForFunction(() => {
+    const msgs = document.querySelectorAll("#room-thread > blazer-message");
+    return msgs[2]
+      && [...msgs[2].querySelectorAll(".msg-mention")].some((el) => el.textContent === "@O'Brien")
+      && [...msgs[3].querySelectorAll(".msg-mention")].some((el) => el.textContent === "@O'Brien");
+  });
+  const afterOBrien = await getMentionsByMsg();
+  assert.equal(afterOBrien[0].mentions.includes("@Dimitri's Antigravity"), false, "unsubmitted draft sender name should not linger");
+  assert.equal(afterOBrien[0].mentions.includes("@Dimitri"), true);
+
+  // Verify 390x844 phone viewport wraps long multi-word mentions cleanly in light and dark schemes with zero overflow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const scheme of ["light", "dark"]) {
+    await page.emulateMedia({ colorScheme: scheme });
+    const phoneCheck = await page.evaluate(() => {
+      const mention = document.querySelector(".msg-mention");
+      const msg = mention.closest("blazer-message");
+      const bubble = msg.shadowRoot.querySelector(".bubble");
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        mentionColor: getComputedStyle(mention).color,
+        bubbleBg: getComputedStyle(bubble).backgroundColor,
+      };
+    });
+    assert.equal(phoneCheck.scrollWidth <= phoneCheck.innerWidth, true, `${scheme}: 390px overflow with long mentions`);
+    assert.notEqual(phoneCheck.mentionColor, phoneCheck.bubbleBg, `${scheme}: mention ink must contrast with bubble background`);
+  }
+
+  assert.equal(await page.evaluate(() => window.__mentionXss || 0), 0, "mentions must remain XSS-free after re-renders");
+});

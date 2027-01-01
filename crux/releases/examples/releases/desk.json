@@ -1,0 +1,16 @@
+{
+  "releases": [
+    {
+      "date": "2026-12-24",
+      "features": [
+        {
+          "title": "Search your drafts",
+          "words": "Find a draft by any word in it. Select **Search**, and type.",
+          "clip": "search",
+          "alt": "A search in the private page finding a draft as its words are typed"
+        }
+      ],
+      "fixes": ["A draft keeps its place in the list after you save it."]
+    }
+  ]
+}

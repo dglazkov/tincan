@@ -1,0 +1,26 @@
+[package]
+name = "releases"
+version = "0.1.0"
+# Its own, not the workspace's: a product takes this directory as it is (crux.toml).
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "A product's release log: a project's list of products and their logs, checked as its server starts, and the files that serve them, to anyone or behind the product's own sign-in."
+
+# It has no documentation test to run, so cargo test starts no rustdoc for it. One that is added needs this gone.
+[lib]
+doctest = false
+
+[dependencies]
+# The part product, which reads the list of products, and server, each where the project's workspace says it is, as the part
+# usage has server.
+product = { workspace = true }
+server = { workspace = true }
+# For the types a request is answered with, as the part server has them.
+axum = { version = "0.8", default-features = false }
+ring = "0.17"
+serde_json = "1"
+
+[dev-dependencies]
+# examples/releases_page.rs, which tests/example.rs asks over HTTP.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }

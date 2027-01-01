@@ -1,0 +1,48 @@
+{
+  "releases": [
+    {
+      "date": "2026-12-26",
+      "features": [
+        {
+          "title": "Play from your computer keyboard",
+          "words": "Hold a chord with your left hand and play the melody with your right. Each key lights up over the storm as you press it. To see every key, hold **Shift**.",
+          "clip": "keys",
+          "alt": "Chords and melody keys lighting up in Dusk as they are played from a keyboard"
+        },
+        {
+          "title": "Save a recording as a video",
+          "words": "Turn a recording into a video of its storm. In **Library**, select a recording, and then select **Save as a file**. Select **Wide video** for a big screen, or **Tall video** for a phone.",
+          "clip": "video",
+          "alt": "Part of a wide video saved from Dusk"
+        },
+        {
+          "title": "Play your own riff through Samples",
+          "words": "Record your voice or a guitar riff, and Samples plays pieces of it on the beat and in the chord. In the controls of Samples, select **Record yours**.",
+          "asked": ["2v6hq0t9wd1xk"]
+        }
+      ],
+      "also": [
+        "Record for up to about four hours, and save the recording as a WAV or MP3 file.",
+        "See how much space your recordings take, in **Library**.",
+        "Keep Dusk and Dawn open in two tabs, and play them at the same time."
+      ],
+      "fixes": [
+        "MP3 files play in Chrome without short gaps on loud beats. To fix an MP3 you saved earlier, save it again.",
+        {
+          "words": "Dusk keeps your recording if the page closes while it records.",
+          "asked": ["0m4rz81yb7cqe", "3kq9d5n2ha8tu"]
+        },
+        "Dusk needs less of your computer's power, so short gaps in the sound are less likely."
+      ]
+    },
+    {
+      "date": "2026-12-23",
+      "features": [
+        {
+          "title": "Meet Dusk",
+          "words": "Dusk is an ambient instrument that plays for as long as you leave it on. Steer it with chords and knobs, or play it from a Launchkey Mini. To keep what you hear, select **Record**."
+        }
+      ]
+    }
+  ]
+}

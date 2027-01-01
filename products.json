@@ -1,0 +1,5 @@
+{
+  "products": [
+    { "id": "home", "name": "Hello", "page": "/", "signin": false, "log": true }
+  ]
+}

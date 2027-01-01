@@ -1,0 +1,8 @@
+{
+  "products": [
+    { "id": "dusk", "name": "Dusk", "page": "/dusk/", "signin": false, "log": true },
+    { "id": "desk", "name": "Private page", "page": "/desk/", "signin": true, "log": true },
+    { "id": "dawn", "name": "Dawn", "page": "/dawn/", "signin": false, "log": false, "held": ["log"] },
+    { "id": "jam", "name": "Jam", "page": "/jam/", "signin": false }
+  ]
+}

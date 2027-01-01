@@ -1,0 +1,5 @@
+{
+  "releases": [
+    { "date": "2026-11-20", "also": ["Move a clip from one track to another."] }
+  ]
+}

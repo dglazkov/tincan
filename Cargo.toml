@@ -1,0 +1,47 @@
+# The project's server, and its workspace: the project's own crates, and crux's parts, as nerd crux copies them into
+# crux/NAME. Written by nerd new from crux's scaffold (crux.toml's store, taking precedence over server's); it is the
+# project's now.
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+auth = { workspace = true }
+load = { workspace = true }
+product = { workspace = true }
+releases = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+server = { workspace = true }
+store = { workspace = true }
+telemetry = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+usage = { workspace = true }
+widget = { workspace = true }
+
+[workspace]
+members = [".", "crux/google", "crux/server", "crux/auth", "crux/store", "crux/telemetry", "crux/product", "crux/widget", "crux/load", "crux/usage", "crux/releases"]
+resolver = "2"
+
+# Where each of crux's parts is, for the project's crates and for a part that depends on another (crux/widget,
+# crux/load, crux/usage and crux/releases on server, crux/releases on crux/product, crux/store on auth and server, and
+# crux/load, crux/usage and crux/product on telemetry for their tests).
+[workspace.dependencies]
+google = { path = "crux/google" }
+server = { path = "crux/server" }
+auth = { path = "crux/auth" }
+store = { path = "crux/store" }
+telemetry = { path = "crux/telemetry" }
+product = { path = "crux/product" }
+widget = { path = "crux/widget" }
+load = { path = "crux/load" }
+usage = { path = "crux/usage" }
+releases = { path = "crux/releases" }
+
+# auth's tests make RSA keys to sign their ID tokens with, which unoptimized takes seconds.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+[profile.dev.package.rsa]
+opt-level = 3

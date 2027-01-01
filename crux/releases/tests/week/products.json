@@ -1,0 +1,17 @@
+{
+  "products": [
+    {
+      "id": "plot",
+      "name": "Plot",
+      "page": "/",
+      "signin": false,
+      "log": true
+    },
+    {
+      "id": "shed",
+      "name": "Shed",
+      "page": "/shed/",
+      "signin": true
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "name": "crux-releases",
+  "private": true,
+  "type": "module",
+  "description": "What nerd-releases.js is built with, at one exact version: a product serves the file, committed, and needs none of it.",
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

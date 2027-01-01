@@ -1,0 +1,15 @@
+{
+  "name": "crux-store-web",
+  "private": true,
+  "type": "module",
+  "description": "Crux reactive Firestore and Cloud Storage web client with Lit signals bridge and zero-Java Node rules-test harness.",
+  "dependencies": {
+    "@lit-labs/signals": "0.3.0",
+    "firebase": "13.4.0",
+    "lit": "3.3.2"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "esbuild": "0.28.2"
+  }
+}

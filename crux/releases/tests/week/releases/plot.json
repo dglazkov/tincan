@@ -1,0 +1,41 @@
+{
+  "releases": [
+    {
+      "date": "2026-12-25",
+      "features": [
+        {
+          "title": "Move beds by dragging them",
+          "words": "Change the layout of your plan by dragging a bed to another place. Near another bed, it lines up with that bed's edges, so rows stay straight. To place it freely, hold **Alt**, or **Option** on a Mac, as you drag."
+        },
+        {
+          "title": "Get a warning before a frost",
+          "words": "Know which beds to cover before a cold night. Select **Settings** and turn on **Frost warnings**. On the evening before a frost, a banner in Plot names the beds. The forecast is for the nearest town, so a plot in a hollow can freeze first."
+        },
+        {
+          "title": "See which crops grow well together",
+          "words": "Select a crop in a bed to see what to plant beside it, under **Good neighbours**. Crops to plant somewhere else are under **Keep away from**."
+        }
+      ],
+      "also": [
+        "Open a plan faster when you come back to it.",
+        "See a plan you've opened before when you have no connection, and make changes that are saved once you're back online."
+      ],
+      "fixes": [
+        "A printed plan includes its last row of beds. If yours is missing that row, print it again.",
+        "Plot is safer when you open a plan that someone shares with you. You don't have to do anything."
+      ]
+    },
+    {
+      "date": "2026-12-18",
+      "features": [
+        {
+          "title": "Share a plan with a link",
+          "words": "Let a neighbour see your plan. Open the plan, select **Share**, and send the link. Whoever opens it can look, and only you can change it."
+        }
+      ],
+      "fixes": [
+        "A crop you take out of a bed stays out after you reload the page."
+      ]
+    }
+  ]
+}

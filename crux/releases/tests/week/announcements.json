@@ -1,0 +1,112 @@
+[
+  {
+    "closedAt": "2026-12-24T23:39:18Z",
+    "last_word": {
+      "words": "Plans now hydrate from IndexedDB before the first snapshot, which takes LCP at the 75th percentile from 2.9 s to 0.9 s. All checks pass, and it's live.\n\nNew: LCP is 0.9 s at p75, with plans hydrated from IndexedDB\nTry: Open https://plot.example/ twice, and choose your plan the second time. It works with no connection too: you see the plan, and changes wait until you're back online.",
+      "left_open": false,
+      "run": "allotment#51",
+      "at": "2026-12-24T23:39:18Z"
+    },
+    "number": 51,
+    "title": "Open a plan faster"
+  },
+  {
+    "closedAt": "2026-12-24T18:02:44Z",
+    "last_word": {
+      "words": "The store for harvests is built: a collection with its rules, indexes and a typed client. No page uses it yet, so there's nothing to see. That comes with #52. All checks pass.",
+      "left_open": false,
+      "run": "allotment#50",
+      "at": "2026-12-24T18:02:44Z"
+    },
+    "number": 50,
+    "title": "Keep a record of each harvest"
+  },
+  {
+    "closedAt": "2026-12-23T22:27:36Z",
+    "last_word": {
+      "words": "Shed's stock page now decodes EAN-13 from a photo and adds the packet to the stock. All checks pass, and it's live behind the sign-in.\n\nNew: Shed counts seed packets from a photo of their barcode\nTry: Open https://plot.example/shed/, sign in, and click **Add packets**.",
+      "left_open": false,
+      "run": "allotment#49",
+      "at": "2026-12-23T22:27:36Z"
+    },
+    "number": 49,
+    "title": "Count seed packets by barcode in Shed"
+  },
+  {
+    "closedAt": "2026-12-23T03:15:02Z",
+    "last_word": {
+      "words": "I fixed a stored XSS: the title of a shared plan went into the page through innerHTML, so whoever sent a link could run a script as the person who opened it. Titles are text now, and a policy refuses inline scripts. There is no sign that anyone used it. It's live, and a plan with such a title shows it as text.",
+      "left_open": false,
+      "run": "allotment#48",
+      "at": "2026-12-23T03:15:02Z"
+    },
+    "number": 48,
+    "title": "A shared plan's title can run a script"
+  },
+  {
+    "closedAt": "2026-12-22T19:48:20Z",
+    "last_word": {
+      "words": "Each crop now has edges to its companions in the crop graph, and the inspector reads them. All checks pass, and I looked at tomatoes on the live site.\n\nNew: The inspector surfaces companion edges from the crop graph\nTry: Open https://plot.example/, choose a crop in a bed, and look under **Good neighbours**. Crops to keep apart are under **Keep away from**.",
+      "left_open": false,
+      "run": "allotment#47",
+      "at": "2026-12-22T19:48:20Z"
+    },
+    "number": 47,
+    "title": "Say which crops grow well together"
+  },
+  {
+    "closedAt": "2026-12-22T01:33:47Z",
+    "last_word": {
+      "words": "New: The browser tests finish in 40 seconds, down from 3 minutes\nTry: Look at the times on https://nerd.example/#/page/allotment/46-tests\n\nThe suites share one Chrome and a warmed emulator, and each part has a context of its own.",
+      "left_open": false,
+      "run": "allotment#46",
+      "at": "2026-12-22T01:33:47Z"
+    },
+    "number": 46,
+    "title": "Speed up the browser tests"
+  },
+  {
+    "closedAt": "2026-12-21T17:12:09Z",
+    "last_word": {
+      "words": "A bed now snaps to the edges of its neighbours and to the 30 cm lattice as it is dragged, by a sweep over the sorted edges. It builds on #41. Holding Alt turns the snapping off. All checks pass, and it's live.\n\nNew: Dragged beds snap to their neighbours' edges, and Alt lets them go free\nTry: Open https://plot.example/, drag a bed near another one, and hold **Alt** to place it freely.",
+      "left_open": false,
+      "run": "allotment#43",
+      "at": "2026-12-21T17:12:09Z"
+    },
+    "number": 43,
+    "title": "Snap beds to their neighbours"
+  },
+  {
+    "closedAt": "2026-12-20T20:05:30Z",
+    "last_word": {
+      "words": "I fixed the printed plan, which has lost its last row of beds since #39: the paginator's end index was exclusive where the layout took it as inclusive. A new test prints a plan of two pages and fails without the fix. It's live.",
+      "left_open": false,
+      "run": "allotment#45",
+      "at": "2026-12-20T20:05:30Z"
+    },
+    "number": 45,
+    "title": "Printed plan loses its last row"
+  },
+  {
+    "closedAt": "2026-12-20T02:41:52Z",
+    "last_word": {
+      "words": "The forecast worker now writes a frost document each evening, and the page's snapshot listener shows it as a banner. All checks pass. I made a frost for a test plan on the live site and saw the banner.\n\nNew: Frost warnings from the forecast worker, shown by the snapshot listener\nTry: Open https://plot.example/, click **Settings**, and turn on **Frost warnings**. On an evening before a frost, a banner names the beds to cover.\nNot sure: The forecast is for the nearest town, so a plot in a hollow can freeze first.",
+      "left_open": false,
+      "run": "allotment#44",
+      "at": "2026-12-20T02:41:52Z"
+    },
+    "number": 44,
+    "title": "Warn of frost"
+  },
+  {
+    "closedAt": "2026-12-19T18:20:11Z",
+    "last_word": {
+      "words": "Beds can now be moved on the plan. The canvas layer captures the pointer and commits the new origin to Firestore on pointerup, so a drag is one write. All checks pass, and I moved a bed on the live site.\n\nNew: Beds are draggable on the canvas, with one write a drag\nTry: Open https://plot.example/, choose a plan, and drag a bed to another place.",
+      "left_open": false,
+      "run": "allotment#41",
+      "at": "2026-12-19T18:20:11Z"
+    },
+    "number": 41,
+    "title": "Drag beds on the plan"
+  }
+]

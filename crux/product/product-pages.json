@@ -1,0 +1,76 @@
+{
+  "about": "Which product a page is of (nerd#2995, s-page-rule): the listed product whose page is the longest start of the path, or none. Each case has a project's products.json, and pages, each a path and the id of its product, empty for none. nerd's internal/telemetry and crux's part product are both held to these.",
+  "cases": [
+    {
+      "name": "Music Lab: the product at / has every page that no other has",
+      "products": [
+        { "id": "dawn", "name": "Dawn", "page": "/", "signin": false },
+        { "id": "dusk", "name": "Dusk", "page": "/dusk/", "signin": false, "log": true },
+        { "id": "ignition", "name": "Ignition", "page": "/ignition/", "signin": false },
+        { "id": "jam", "name": "Jam", "page": "/jam/", "signin": false }
+      ],
+      "pages": [
+        ["/", "dawn"],
+        ["/dusk/", "dusk"],
+        ["/dusk", "dusk"],
+        ["/dusk/library", "dusk"],
+        ["/duskier", "dawn"],
+        ["/Dusk/", "dawn"],
+        ["/songs/dusk/", "dawn"],
+        ["/ignition/", "ignition"],
+        ["/jam/index.html", "jam"]
+      ]
+    },
+    {
+      "name": "Reverie: pages with no slash at their end, and one listed as no product",
+      "products": [
+        { "id": "reverie", "name": "Reverie", "page": "/", "signin": false },
+        { "id": "reverie-bench", "name": "Reverie Bench", "page": "/artifacts", "signin": true },
+        { "id": "character-bench", "name": "Character Bench", "page": "/characters", "signin": true },
+        { "id": "banana-bench", "name": "Banana Bench", "page": "/banana", "signin": true },
+        { "id": "turnaround", "name": "Character turnaround", "page": "/bench.html", "signin": false, "listed": false }
+      ],
+      "pages": [
+        ["/", "reverie"],
+        ["/artifacts", "reverie-bench"],
+        ["/artifacts/", "reverie-bench"],
+        ["/artifacts/12", "reverie-bench"],
+        ["/artifacts-old", "reverie"],
+        ["/characters", "character-bench"],
+        ["/banana", "banana-bench"],
+        ["/bench.html", ""],
+        ["/bench.htm", "reverie"]
+      ]
+    },
+    {
+      "name": "The blog: with no product at /, a page that none claims is of none",
+      "products": [{ "id": "private-page", "name": "Private page", "page": "/admin/", "signin": true, "log": true }],
+      "pages": [
+        ["/", ""],
+        ["/2026/12/a-post/", ""],
+        ["/admin/", "private-page"],
+        ["/admin", "private-page"],
+        ["/admin/drafts", "private-page"],
+        ["/administration/", ""]
+      ]
+    },
+    {
+      "name": "The longest start wins, whatever the list's order",
+      "products": [
+        { "id": "studio", "name": "Studio", "page": "/lab/studio/", "signin": false },
+        { "id": "lab", "name": "Lab", "page": "/lab", "signin": false },
+        { "id": "draft", "name": "Draft", "page": "/lab/studio/draft/", "signin": false, "listed": false },
+        { "id": "poster", "name": "Poster", "page": "/lab/studio/draft/poster/", "signin": false }
+      ],
+      "pages": [
+        ["/lab", "lab"],
+        ["/lab/other", "lab"],
+        ["/lab/studio", "studio"],
+        ["/lab/studio/one", "studio"],
+        ["/lab/studio/draft/one", ""],
+        ["/lab/studio/draft/poster", "poster"],
+        ["/", ""]
+      ]
+    }
+  ]
+}

@@ -1,0 +1,80 @@
+# What nerd needs to know to deploy this project. `nerd guide` lists what else can go here.
+name = "tincan"
+project = "tincan-c26f9d"
+domains = ["tincan.lab.glazkov.ai"]
+# Optional: narrow which files trigger deploys and ship (see `nerd guide manifest`).
+# ships = ["**", "!tests/**", "!docs/**"]
+
+# How crux-pack builds the project's server image on the stripped Ubuntu 26.04 base layer, running /app on PORT.
+# Written by nerd new from crux's scaffold (crux.toml's server); it is the project's now.
+
+[package]
+base = "ubuntu-26.04"
+cmd = ["/app"]
+
+[[package.layer]]
+name = "server"
+kind = "rust"
+inputs = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "products.json",
+  "usage.json",
+  "src/**",
+  "crux/**",
+  "!crux/chrome/**",
+  "!crux/probe/**",
+  "!crux/store-web/**",
+  "!crux/*/tests/**",
+  "!crux/*/src/tests/**",
+  "!crux/*/src/tests.rs",
+  "!crux/*/examples/**",
+  "!crux/*/fixtures/**",
+  "!crux/**/*.md",
+  "!crux/**/*.ts",
+  "!crux/**/*.mts",
+  "!crux/**/*.test.*",
+  "!crux/*/ready.sh",
+  "!crux/*/package*.json",
+  "!crux/*/node_modules/**",
+  "!crux/usage/misspelt/**",
+  "!crux/product/product-pages.json",
+]
+package = "app"
+bin = "app"
+dest = "/app"
+
+[[package.layer]]
+name = "releases"
+kind = "files"
+from = "releases"
+dest = "/releases"
+
+[crux]
+commit = "7db96168d98b69e47a2e40d3ac3fc9280e1e813f"
+parts = ["google", "store", "server", "auth", "telemetry", "product", "widget", "probe", "chrome", "load", "usage", "releases", "store-web"]
+
+[[test]]
+name = "cargo"
+run = "cargo test"
+covers = ["**"]
+tools = ["cargo --version"]
+limit = "10m"
+
+[[test]]
+name = "page"
+run = "sh crux/chrome/ready.sh && crux/chrome/node_modules/.bin/tsx tests/run.mjs page"
+covers = ["**"]
+tools = ["cargo --version", "node --version"]
+limit = "10m"
+
+[[intuition]]
+name = "speed"
+run = "sh crux/chrome/ready.sh >&2 && crux/chrome/node_modules/.bin/tsx crux/probe/speed.ts --page home=/ --json"
+when = ["deploy"]
+baseline = "probe/speed.json"
+
+[firebase]
+firestore = "firestore.rules"
+storage = "storage.rules"
+sandbox = true

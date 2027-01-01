@@ -1,0 +1,44 @@
+rules_version = '2';
+
+// Starter default-deny Firestore Security Rules.
+// Keep every rule explicit; `nerd project arch` checks these against `src/store.rs` and `web/store.ts`.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider == 'google.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function server() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider == 'custom'
+        && request.auth.uid == 'server';
+    }
+
+    // Per-user upload grant checked cross-service by `storage.rules` via `firestore.get()`.
+    match /uploads/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    // Short-lived passes for `/v/{pass}/*` sandboxed HTML artifacts (12-hour maximum lifetime).
+    // A pass's name is the only key to its page: the server makes it, 128 bits of randomness in 22 characters or more.
+    // Reads take any name, so that a pass with a shorter name from before is served until it expires.
+    match /sandbox_passes/{pass} {
+      allow read: if server();
+      allow create, update: if server()
+        && pass.matches('^[A-Za-z0-9_-]{22,128}$')
+        && request.resource.data.expiresAt is timestamp
+        && request.resource.data.expiresAt > request.time
+        && request.resource.data.expiresAt <= request.time + duration.value(12, 'h')
+        && request.resource.data.sha256 is string
+        && request.resource.data.sha256.matches('^[0-9a-f]{64}$');
+      allow delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

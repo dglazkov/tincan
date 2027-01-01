@@ -1,0 +1,35 @@
+[package]
+name = "telemetry"
+version = "0.1.0"
+# Its own, not the workspace's: a part reaches nothing outside its directory, in crux or in a product that takes it.
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "What a product's server records of its use, as nerd reads it (nerd guide telemetry): its events, its errors with their stacks, and the paths /nerd/event and /nerd/feedback."
+
+# It has no documentation test to run, so cargo test starts no rustdoc for it. One that is added needs this gone.
+[lib]
+doctest = false
+
+[features]
+default = ["routes"]
+routes = ["dep:axum", "dep:getrandom", "dep:sha2"]
+
+[dependencies]
+# tokio, for the socket's address (ConnectInfo), which the part server already builds with.
+axum = { version = "0.8", default-features = false, features = ["tokio"], optional = true }
+# A browser's ID (crux#760), drawn as the part auth draws a session's.
+getrandom = { version = "0.2", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.10", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+futures-util = { version = "0.3", default-features = false }
+
+# A panic said by the hook, in a process of the test's own, as the hook is the process's: a main of its own.
+[[test]]
+name = "panic"
+harness = false

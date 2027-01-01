@@ -1,0 +1,5 @@
+{
+  "probes": [
+    { "name": "home.opened", "title": "Opened the home page", "on": "open", "page": "/" }
+  ]
+}

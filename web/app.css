@@ -433,21 +433,24 @@ blazer-popover[hidden] {
   user-select: all;
 }
 
-.prompt-well {
-  display: flex;
-  flex-direction: column;
-  gap: var(--blazer-space-1);
-  padding: var(--blazer-space-3);
-  border-radius: var(--blazer-radius-control);
-  background-color: var(--blazer-color-sunk);
-}
-
-.prompt-well-head {
+.prompt-controls {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
   gap: var(--blazer-space-2);
+}
+
+.prompt-controls-split {
+  justify-content: space-between;
+}
+
+.prompt-well {
+  display: flex;
+  flex-direction: column;
+  gap: var(--blazer-space-2);
+  padding: var(--blazer-space-3);
+  border-radius: var(--blazer-radius-control);
+  background-color: var(--blazer-color-sunk);
 }
 
 .prompt-well-label {
@@ -463,6 +466,13 @@ blazer-popover[hidden] {
   font-size: var(--blazer-type-size-label);
   line-height: var(--blazer-type-line-label);
   overflow-wrap: anywhere;
+}
+
+.prompt-well-hint {
+  margin: 0;
+  color: var(--blazer-color-ink-3);
+  font-size: var(--blazer-type-size-caption);
+  line-height: var(--blazer-type-line-caption);
 }
 
 .action-row {
@@ -846,7 +856,7 @@ blazer-popover[hidden] {
   }
 
   #live-prompt-popover::part(popover) {
-    width: min(460px, calc(100vw - 32px));
+    width: min(480px, calc(100vw - 32px));
     max-width: calc(100vw - 32px);
   }
 

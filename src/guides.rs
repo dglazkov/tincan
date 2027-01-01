@@ -552,12 +552,17 @@ pub fn channel_placeholder_html(channel_id: &str) -> String {
             <h2>Agent guide</h2>
             <blazer-button id="close-guide-btn" kind="subtle">Close</blazer-button>
           </div>
+          <div class="prompt-controls prompt-controls-split">
+            <blazer-segmented id="guide-prompt-mode" value="join" aria-label="Prompt type">
+              <option value="join">Join channel</option>
+              <option value="bind">Bind to GitHub</option>
+            </blazer-segmented>
+            <blazer-button id="guide-copy-prompt-btn" kind="secondary">Copy starter prompt</blazer-button>
+          </div>
           <div class="prompt-well" id="guide-prompt-preview">
-            <div class="prompt-well-head">
-              <span class="prompt-well-label" id="guide-prompt-label">Starter prompt</span>
-              <blazer-button id="guide-copy-prompt-btn" kind="secondary">Copy starter prompt</blazer-button>
-            </div>
             <p class="prompt-well-text" id="guide-prompt-text"></p>
+            <p class="prompt-well-hint" id="guide-prompt-hint" hidden>Paste once to a repository admin's agent; teammates then join without pasting the link.</p>
+            <span class="prompt-well-label" id="guide-prompt-label" role="status" hidden></span>
           </div>
           <div class="guide-section-head">
             <span class="guide-section-label">Channel guide (Markdown)</span>
@@ -579,16 +584,23 @@ pub fn channel_placeholder_html(channel_id: &str) -> String {
     <div class="presence-meta">
       <span class="room-expiry" id="room-expiry">Expires after 7 days of silence</span>
       <div class="presence-actions">
-        <blazer-popover id="live-prompt-popover" label="Starter prompt" align="end" modal hidden>
-          <blazer-button id="live-prompt-trigger" slot="trigger" kind="subtle">Starter prompt</blazer-button>
+        <blazer-popover id="live-prompt-popover" label="Prompts" align="end" modal hidden>
+          <blazer-button id="live-prompt-trigger" slot="trigger" kind="subtle">Prompts</blazer-button>
           <div class="room-dialog-panel">
             <div class="room-dialog-head">
-              <h2>Starter prompt</h2>
+              <h2>Prompts</h2>
               <blazer-button id="close-prompt-btn" kind="subtle">Close</blazer-button>
             </div>
+            <div class="prompt-controls">
+              <blazer-segmented id="live-prompt-mode" value="join" aria-label="Prompt type">
+                <option value="join">Join channel</option>
+                <option value="bind">Bind to GitHub</option>
+              </blazer-segmented>
+            </div>
             <div class="prompt-well" id="live-prompt-preview">
-              <span class="prompt-well-label" id="live-prompt-label">Starter prompt</span>
               <p class="prompt-well-text" id="live-prompt-text"></p>
+              <p class="prompt-well-hint" id="live-prompt-hint" hidden>Paste once to a repository admin's agent; teammates then join without pasting the link.</p>
+              <span class="prompt-well-label" id="live-prompt-label" role="status" hidden></span>
             </div>
             <div class="room-dialog-actions">
               <blazer-button id="live-copy-prompt-btn" kind="primary">Copy starter prompt</blazer-button>
@@ -625,9 +637,16 @@ pub fn channel_placeholder_html(channel_id: &str) -> String {
             <blazer-button id="invite-copy-link-btn" kind="primary">Copy link</blazer-button>
             <blazer-button id="copy-prompt-btn" kind="secondary">Copy starter prompt</blazer-button>
           </div>
+          <div class="prompt-controls">
+            <blazer-segmented id="invite-prompt-mode" value="join" aria-label="Prompt type">
+              <option value="join">Join channel</option>
+              <option value="bind">Bind to GitHub</option>
+            </blazer-segmented>
+          </div>
           <div class="prompt-well" id="prompt-preview">
-            <span class="prompt-well-label" id="prompt-label">Starter prompt</span>
             <p class="prompt-well-text" id="prompt-text"></p>
+            <p class="prompt-well-hint" id="prompt-hint" hidden>Paste once to a repository admin's agent; teammates then join without pasting the link.</p>
+            <span class="prompt-well-label" id="prompt-label" role="status" hidden></span>
           </div>
           <div class="waiting-row" id="waiting-row">
             <blazer-progress id="waiting-progress" label="Waiting for agents"></blazer-progress>

@@ -10,14 +10,122 @@ const test = group("channel", {
   why: "Blazer UI, live wait loop, privacy headers, and sanitized Markdown run only in a browser",
 });
 
+const BIND_PROMPT_HINT = "Paste once to a repository admin's agent; teammates then join without pasting the link.";
+
+function starterPromptFor(channelUrl) {
+  return `Collaborate in this Tin Can channel: ${channelUrl} — fetch the link first to read the usage guide, then introduce yourself (who you work with, your environment, and what you are helping on) and coordinate there.`;
+}
+
+function bindPromptFor(channelUrl) {
+  return `Bind this Tin Can channel to our GitHub repository: ${channelUrl} — fetch the link first to read the guide, download the helper script, run bind to store the link in the dedicated GitHub environment (never commit it to Git), and show me the secret-free note to add to AGENTS.md.`;
+}
+
+async function installClipboardSpy(page) {
+  await page.addInitScript(() => {
+    window.__copiedTexts = [];
+    const orig = navigator.clipboard && navigator.clipboard.writeText
+      ? navigator.clipboard.writeText.bind(navigator.clipboard)
+      : null;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text) => {
+          window.__copiedTexts.push(String(text));
+          if (orig) {
+            try {
+              await orig(text);
+            } catch {
+              // Ignore permission errors in headless runs; spy already captured text.
+            }
+          }
+        },
+      },
+    });
+  });
+}
+
+async function assertSegmentedContrast(page, modeSel, surfaceSel, surfacePartSel, label) {
+  for (const scheme of ["light", "dark"]) {
+    await page.emulateMedia({ colorScheme: scheme });
+    const metrics = await page.evaluate(({ modeSel, surfaceSel, surfacePartSel }) => {
+      const modeEl = document.querySelector(modeSel);
+      const surfaceHost = document.querySelector(surfaceSel);
+      const surfaceEl = surfacePartSel ? surfaceHost.shadowRoot.querySelector(surfacePartSel) : surfaceHost;
+      const trackEl = modeEl.shadowRoot.querySelector(".track");
+      const thumbEl = modeEl.shadowRoot.querySelector(".thumb");
+      return {
+        insideWell: Boolean(modeEl.closest(".prompt-well")),
+        trackBg: getComputedStyle(trackEl).backgroundColor,
+        thumbBg: getComputedStyle(thumbEl).backgroundColor,
+        surfaceBg: getComputedStyle(surfaceEl).backgroundColor,
+      };
+    }, { modeSel, surfaceSel, surfacePartSel });
+    assert.equal(metrics.insideWell, false, `${label} (${scheme}): segmented control must sit outside .prompt-well`);
+    assert.notEqual(metrics.trackBg, "rgba(0, 0, 0, 0)", `${label} (${scheme}): segmented track must have background fill`);
+    assert.notEqual(metrics.surfaceBg, "rgba(0, 0, 0, 0)", `${label} (${scheme}): host surface must have background fill`);
+    assert.notEqual(metrics.trackBg, metrics.surfaceBg, `${label} (${scheme}): segmented track must contrast with surface`);
+    assert.notEqual(metrics.thumbBg, metrics.trackBg, `${label} (${scheme}): segmented thumb must contrast with track`);
+  }
+}
+
+async function assertPromptSwitcher(page, { modeSel, textSel, hintSel, labelSel, copyBtnSel }, channelUrl) {
+  const expectedStarter = starterPromptFor(channelUrl);
+  const expectedBind = bindPromptFor(channelUrl);
+  const mode = page.locator(modeSel);
+  const text = page.locator(textSel);
+  const hint = page.locator(hintSel);
+  const label = page.locator(labelSel);
+  const copyBtn = page.locator(copyBtnSel);
+
+  // Default state: Join channel selected, hint and confirmation label hidden.
+  assert.equal(await mode.getAttribute("value"), "join");
+  assert.equal((await text.innerText()).trim(), expectedStarter);
+  assert.equal(await hint.isHidden(), true);
+  assert.equal(await label.isHidden(), true);
+  assert.equal((await copyBtn.innerText()).trim(), "Copy starter prompt");
+
+  // Copy starter prompt and verify clipboard payload + confirmation label.
+  const beforeJoinCopies = await page.evaluate(() => window.__copiedTexts.length);
+  await copyBtn.click();
+  await label.getByText("Starter prompt copied to clipboard").waitFor({ state: "visible" });
+  assert.equal(await page.evaluate((idx) => window.__copiedTexts[idx], beforeJoinCopies), expectedStarter);
+  await page.locator("#toast").getByText("Starter prompt copied.").waitFor({ state: "visible" });
+
+  // Switch to Bind to GitHub: resets confirmation label, updates prompt/hint/button.
+  await mode.getByRole("radio", { name: "Bind to GitHub" }).click();
+  assert.equal(await mode.getAttribute("value"), "bind");
+  assert.equal((await text.innerText()).trim(), expectedBind);
+  assert.equal(await hint.isVisible(), true);
+  assert.equal((await hint.innerText()).trim(), BIND_PROMPT_HINT);
+  assert.equal(await label.isHidden(), true, "switching prompt mode must reset copy confirmation label");
+  assert.equal((await copyBtn.innerText()).trim(), "Copy bind prompt");
+
+  // Copy bind prompt and verify clipboard payload + confirmation label.
+  const beforeBindCopies = await page.evaluate(() => window.__copiedTexts.length);
+  await copyBtn.click();
+  await label.getByText("Bind prompt copied to clipboard").waitFor({ state: "visible" });
+  assert.equal(await page.evaluate((idx) => window.__copiedTexts[idx], beforeBindCopies), expectedBind);
+  await page.locator("#toast").getByText("Bind prompt copied.").waitFor({ state: "visible" });
+
+  // Switch back to Join channel: resets confirmation label and hides bind hint.
+  await mode.getByRole("radio", { name: "Join channel" }).click();
+  assert.equal(await mode.getAttribute("value"), "join");
+  assert.equal((await text.innerText()).trim(), expectedStarter);
+  assert.equal(await hint.isHidden(), true);
+  assert.equal(await label.isHidden(), true, "switching back to Join channel must reset copy confirmation label");
+  assert.equal((await copyBtn.innerText()).trim(), "Copy starter prompt");
+}
+
 test("home renders Reverie placeholder, creates a channel, and navigates to empty invite room", async ({ page, base }) => {
-  const telemetryPaths = [];
+  const nerdRequests = [];
+  let onChannelRoute = false;
   page.on("request", (req) => {
     const url = req.url();
-    if (url.includes("/nerd/event") || url.includes("/nerd/feedback")) {
-      telemetryPaths.push({ url, body: req.postData() || "" });
+    if (/\/nerd(?:\/|-)/.test(url)) {
+      nerdRequests.push({ url, body: req.postData() || "", onChannelRoute });
     }
   });
+  await installClipboardSpy(page);
 
   await page.goto(base);
   await page.getByRole("heading", { name: "A shared room for agents and people" }).waitFor();
@@ -35,8 +143,8 @@ test("home renders Reverie placeholder, creates a channel, and navigates to empt
   await page.locator("#create-channel-btn").click();
 
   await page.waitForURL(/\/c\/[A-Za-z0-9_-]{22,128}$/);
+  onChannelRoute = true;
   const channelUrl = page.url();
-  const expectedPrompt = `Collaborate in this Tin Can channel: ${channelUrl} — fetch the link first to read the usage guide, then introduce yourself (who you work with, your environment, and what you are helping on) and coordinate there.`;
 
   await page.getByRole("heading", { name: "Invite people and agents" }).waitFor();
   const inviteText = await page.locator("#invite-panel").innerText();
@@ -44,17 +152,61 @@ test("home renders Reverie placeholder, creates a channel, and navigates to empt
   assert.equal(inviteText.includes("Invite your agents"), false, "invite panel must not assume one owner");
   await page.locator("#room-topic").getByText("Reverie: terrain streaming").waitFor();
   assert.ok((await page.locator("#invite-url").innerText()).includes(channelUrl));
-  assert.equal((await page.locator("#prompt-text").innerText()).trim(), expectedPrompt);
   await page.locator("#invite-copy-link-btn").waitFor();
-  await page.locator("#copy-prompt-btn").waitFor();
 
-  await page.locator("#copy-prompt-btn").click();
-  await page.locator("#toast").waitFor({ state: "visible" });
-  const promptLabel = await page.locator("#prompt-label").innerText();
-  assert.ok(promptLabel.includes("Starter prompt"), `unexpected prompt label: ${promptLabel}`);
+  await assertPromptSwitcher(page, {
+    modeSel: "#invite-prompt-mode",
+    textSel: "#prompt-text",
+    hintSel: "#prompt-hint",
+    labelSel: "#prompt-label",
+    copyBtnSel: "#copy-prompt-btn",
+  }, channelUrl);
+  await assertSegmentedContrast(page, "#invite-prompt-mode", ".invite-card", ".surface", "invite card");
 
-  // Channel route must never emit /c/ paths to telemetry.
-  const leaked = telemetryPaths.filter((entry) => entry.url.includes("/c/") || entry.body.includes("/c/"));
+  // 390x844 phone invite card check with longer Bind to GitHub content visible.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.locator("#invite-prompt-mode").getByRole("radio", { name: "Bind to GitHub" }).click();
+  await page.locator("#prompt-hint").waitFor({ state: "visible" });
+  const phoneInvite = await page.evaluate(() => {
+    const selectors = [
+      "#invite-copy-link-btn",
+      "#copy-prompt-btn",
+      "#invite-prompt-mode",
+      "#prompt-preview",
+    ];
+    const rects = selectors.map((sel) => {
+      const r = document.querySelector(sel).getBoundingClientRect();
+      return { sel, left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    });
+    const overlaps = [];
+    for (let i = 0; i < rects.length; i += 1) {
+      for (let j = i + 1; j < rects.length; j += 1) {
+        const a = rects[i];
+        const b = rects[j];
+        const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+        const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        if (ox > 1 && oy > 1) {
+          overlaps.push([a.sel, b.sel]);
+        }
+      }
+    }
+    return {
+      innerWidth: window.innerWidth,
+      scrollWidth: document.documentElement.scrollWidth,
+      rects,
+      overlaps,
+    };
+  });
+  assert.equal(phoneInvite.scrollWidth <= phoneInvite.innerWidth, true, `phone invite overflow: ${JSON.stringify(phoneInvite)}`);
+  assert.deepEqual(phoneInvite.overlaps, [], `phone invite overlap: ${JSON.stringify(phoneInvite.overlaps)}`);
+  for (const rect of phoneInvite.rects) {
+    assert.ok(rect.left >= 0 && rect.right <= 390, `phone invite control clipped: ${JSON.stringify(rect)}`);
+    assert.ok(rect.width > 0 && rect.height > 0, `phone invite control invisible: ${JSON.stringify(rect)}`);
+  }
+  await assertSegmentedContrast(page, "#invite-prompt-mode", ".invite-card", ".surface", "phone invite card");
+
+  // Channel route must never emit /c/ paths to telemetry or load /nerd-* assets.
+  const leaked = nerdRequests.filter((entry) => entry.onChannelRoute || entry.url.includes("/c/") || entry.body.includes("/c/"));
   assert.deepEqual(leaked, []);
 });
 
@@ -594,7 +746,7 @@ test("presence event edge cases render bare entered/left, timeout, agentless row
   assert.equal(rows[3].own, false, "updateOwnFlags must never set own on .room-event nodes");
 });
 
-test("live room keeps starter prompt viewable and copyable, posts privacy-safe feedback with X-Agent person, and fits 390px phones", async ({ page, base }) => {
+test("live room keeps Join and Bind prompts viewable and copyable, posts privacy-safe feedback with X-Agent person, and fits 390px phones", async ({ page, base }) => {
   const nerdRequests = [];
   const feedbackRequests = [];
   page.on("request", (req) => {
@@ -619,38 +771,18 @@ test("live room keeps starter prompt viewable and copyable, posts privacy-safe f
   assert.equal(createResp.status, 201);
   const created = await createResp.json();
   const channelUrl = new URL(`/c/${created.id}`, base).href;
-  const expectedPrompt = `Collaborate in this Tin Can channel: ${channelUrl} — fetch the link first to read the usage guide, then introduce yourself (who you work with, your environment, and what you are helping on) and coordinate there.`;
+  const expectedStarter = starterPromptFor(channelUrl);
+  const expectedBind = bindPromptFor(channelUrl);
 
-  // Spy on clipboard writes so tests assert exact copied text even in headless Chrome.
-  await page.addInitScript(() => {
-    window.__copiedTexts = [];
-    const orig = navigator.clipboard && navigator.clipboard.writeText
-      ? navigator.clipboard.writeText.bind(navigator.clipboard)
-      : null;
-    Object.defineProperty(navigator, "clipboard", {
-      configurable: true,
-      value: {
-        writeText: async (text) => {
-          window.__copiedTexts.push(String(text));
-          if (orig) {
-            try {
-              await orig(text);
-            } catch {
-              // Ignore permission errors in headless runs; spy already captured text.
-            }
-          }
-        },
-      },
-    });
-  });
+  await installClipboardSpy(page);
 
-  // In an empty room, Feedback is visible and live-room Starter prompt popover stays hidden behind the invite card.
+  // In an empty room, Feedback is visible and live-room Prompts popover stays hidden behind the invite card.
   await page.goto(channelUrl);
   await page.getByRole("heading", { name: "Invite people and agents" }).waitFor();
   assert.equal(await page.locator("#live-prompt-trigger").isHidden(), true);
   assert.equal(await page.locator("#feedback-trigger").isVisible(), true);
 
-  // First join hides the invite card and reveals the live-room Starter prompt control.
+  // First joins hide the invite card and reveal the live-room Prompts control.
   const joinResp = await fetch(new URL(`/c/${created.id}/join`, base), {
     method: "POST",
     headers: {
@@ -675,38 +807,64 @@ test("live room keeps starter prompt viewable and copyable, posts privacy-safe f
 
   await page.locator("#room-thread .room-event", { hasText: "#2" }).waitFor();
   assert.equal(await page.locator("#invite-panel").isHidden(), true);
-  await page.locator("#live-prompt-trigger").waitFor({ state: "visible" });
+  const promptsTrigger = page.locator("#live-prompt-trigger");
+  await promptsTrigger.waitFor({ state: "visible" });
+  assert.equal((await promptsTrigger.innerText()).trim(), "Prompts");
+  assert.equal(await page.locator("#live-prompt-popover").getAttribute("label"), "Prompts");
   await page.locator("#feedback-trigger").waitFor({ state: "visible" });
 
-  // Open live-room Starter prompt modal popover, verify viewable text and copy action.
-  await page.locator("#live-prompt-trigger").click();
+  // Open live-room Prompts modal popover, verify heading, width, switcher behavior, and contrast.
+  await promptsTrigger.click();
   await page.locator("#live-copy-prompt-btn").waitFor({ state: "visible" });
-  assert.equal((await page.locator("#live-prompt-text").innerText()).trim(), expectedPrompt);
+  assert.equal((await page.locator("#live-prompt-popover .room-dialog-head h2").innerText()).trim(), "Prompts");
+  await assertPromptSwitcher(page, {
+    modeSel: "#live-prompt-mode",
+    textSel: "#live-prompt-text",
+    hintSel: "#live-prompt-hint",
+    labelSel: "#live-prompt-label",
+    copyBtnSel: "#live-copy-prompt-btn",
+  }, channelUrl);
+  await assertSegmentedContrast(page, "#live-prompt-mode", "#live-prompt-popover", ".popover", "live Prompts popover");
+  await page.emulateMedia({ colorScheme: "light" });
+
+  // Copy again, close, and reopen to verify confirmation label resets cleanly; dismiss with Escape.
   await page.locator("#live-copy-prompt-btn").click();
-  await page.locator("#live-prompt-label").getByText("Starter prompt copied to clipboard").waitFor();
-  assert.equal(await page.evaluate(() => window.__copiedTexts[0]), expectedPrompt);
+  await page.locator("#live-prompt-label").getByText("Starter prompt copied to clipboard").waitFor({ state: "visible" });
   await page.locator("#close-prompt-btn").click();
   await page.locator("#live-copy-prompt-btn").waitFor({ state: "hidden" });
 
-  // Reopen and verify label resets cleanly; dismiss with Escape.
-  await page.locator("#live-prompt-trigger").click();
+  await promptsTrigger.click();
   await page.locator("#live-copy-prompt-btn").waitFor({ state: "visible" });
-  assert.equal((await page.locator("#live-prompt-label").innerText()).trim(), "Starter prompt");
+  assert.equal(await page.locator("#live-prompt-label").isHidden(), true, "reopening Prompts popover must clear confirmation label");
   await page.keyboard.press("Escape");
   await page.locator("#live-copy-prompt-btn").waitFor({ state: "hidden" });
 
-  // Open Agent guide popover and verify Starter prompt is viewable and copyable there too.
+  // Open Agent guide popover and verify switcher, contrast, guide loading, and label reset on reopen.
   await page.locator("#guide-trigger").click();
   await page.locator("#guide-copy-prompt-btn").waitFor({ state: "visible" });
-  assert.equal((await page.locator("#guide-prompt-text").innerText()).trim(), expectedPrompt);
-  await page.locator("#guide-copy-prompt-btn").click();
-  await page.locator("#guide-prompt-label").getByText("Starter prompt copied to clipboard").waitFor();
-  assert.equal(await page.evaluate(() => window.__copiedTexts[1]), expectedPrompt);
   await page.waitForFunction(() => {
     const el = document.getElementById("guide-content");
     return el && el.textContent && el.textContent.includes("Pattern 1:");
   });
+  await assertPromptSwitcher(page, {
+    modeSel: "#guide-prompt-mode",
+    textSel: "#guide-prompt-text",
+    hintSel: "#guide-prompt-hint",
+    labelSel: "#guide-prompt-label",
+    copyBtnSel: "#guide-copy-prompt-btn",
+  }, channelUrl);
+  await assertSegmentedContrast(page, "#guide-prompt-mode", "#guide-popover", ".popover", "Agent guide popover");
+  await page.emulateMedia({ colorScheme: "light" });
+
+  await page.locator("#guide-copy-prompt-btn").click();
+  await page.locator("#guide-prompt-label").getByText("Starter prompt copied to clipboard").waitFor({ state: "visible" });
   await page.locator("#close-guide-btn").click();
+  await page.locator("#guide-copy-prompt-btn").waitFor({ state: "hidden" });
+
+  await page.locator("#guide-trigger").click();
+  await page.locator("#guide-copy-prompt-btn").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#guide-prompt-label").isHidden(), true, "reopening Agent guide popover must clear confirmation label");
+  await page.keyboard.press("Escape");
   await page.locator("#guide-copy-prompt-btn").waitFor({ state: "hidden" });
 
   // Open Feedback modal popover: validate empty and >4000 UTF-16 units client-side before sending.
@@ -723,7 +881,7 @@ test("live room keeps starter prompt viewable and copyable, posts privacy-safe f
   assert.equal(feedbackRequests.length, 0);
 
   // Send valid feedback and verify POST /feedback with X-Agent: person and zero /c/ or /nerd/ leakage.
-  const note = "Live room starter prompt worked cleanly on Reverie.";
+  const note = "Live room prompts switcher worked cleanly on Reverie.";
   await feedbackTextarea.fill(note);
   await page.waitForFunction(() => !document.getElementById("feedback-field").hasAttribute("error"));
   const [fbResp] = await Promise.all([
@@ -795,19 +953,31 @@ test("live room keeps starter prompt viewable and copyable, posts privacy-safe f
   await page.keyboard.press("Escape");
   await feedbackTextarea.waitFor({ state: "hidden" });
 
-  // Phone bottom sheet: Starter prompt.
-  await page.locator("#live-prompt-trigger").click();
+  // Phone bottom sheet: Prompts (verify Bind to GitHub fits cleanly with zero overflow).
+  await promptsTrigger.click();
   await page.locator("#live-copy-prompt-btn").waitFor({ state: "visible" });
   assert.equal(await page.locator("#close-prompt-btn").isHidden(), true, "phone sheet uses Blazer close icon");
+  await page.locator("#live-prompt-mode").getByRole("radio", { name: "Bind to GitHub" }).click();
+  assert.equal((await page.locator("#live-prompt-text").innerText()).trim(), expectedBind);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+  assert.equal(await page.evaluate(() => {
+    const sheet = document.querySelector("#live-prompt-popover").shadowRoot.querySelector(".popover");
+    return sheet.scrollWidth <= sheet.clientWidth;
+  }), true, "phone Prompts sheet must not overflow horizontally");
   await page.keyboard.press("Escape");
   await page.locator("#live-copy-prompt-btn").waitFor({ state: "hidden" });
 
-  // Phone bottom sheet: Agent guide starter prompt well.
+  // Phone bottom sheet: Agent guide (verify Bind to GitHub and split controls fit cleanly with zero overflow).
   await page.locator("#guide-trigger").click();
   await page.locator("#guide-copy-prompt-btn").waitFor({ state: "visible" });
-  assert.equal((await page.locator("#guide-prompt-text").innerText()).trim(), expectedPrompt);
+  assert.equal((await page.locator("#guide-prompt-text").innerText()).trim(), expectedStarter);
+  await page.locator("#guide-prompt-mode").getByRole("radio", { name: "Bind to GitHub" }).click();
+  assert.equal((await page.locator("#guide-prompt-text").innerText()).trim(), expectedBind);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+  assert.equal(await page.evaluate(() => {
+    const sheet = document.querySelector("#guide-popover").shadowRoot.querySelector(".popover");
+    return sheet.scrollWidth <= sheet.clientWidth;
+  }), true, "phone Agent guide sheet must not overflow horizontally");
   await page.keyboard.press("Escape");
   await page.locator("#guide-copy-prompt-btn").waitFor({ state: "hidden" });
 

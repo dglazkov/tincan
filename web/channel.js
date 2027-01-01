@@ -13,6 +13,23 @@ const channelId = readChannelId();
 const channelUrl = `${location.origin}/c/${encodeURIComponent(channelId)}`;
 const guideUrl = `/c/${encodeURIComponent(channelId)}/guide.md`;
 const starterPrompt = `Collaborate in this Tin Can channel: ${channelUrl} — fetch the link first to read the usage guide, then introduce yourself (who you work with, your environment, and what you are helping on) and coordinate there.`;
+const bindPrompt = `Bind this Tin Can channel to our GitHub repository: ${channelUrl} — fetch the link first to read the guide, download the helper script, run bind to store the link in the dedicated GitHub environment (never commit it to Git), and show me the secret-free note to add to AGENTS.md.`;
+const PROMPT_MODES = {
+  join: {
+    text: starterPrompt,
+    hint: "",
+    copyButtonLabel: "Copy starter prompt",
+    copiedToast: "Starter prompt copied.",
+    copiedLabel: "Starter prompt copied to clipboard",
+  },
+  bind: {
+    text: bindPrompt,
+    hint: "Paste once to a repository admin's agent; teammates then join without pasting the link.",
+    copyButtonLabel: "Copy bind prompt",
+    copiedToast: "Bind prompt copied.",
+    copiedLabel: "Bind prompt copied to clipboard",
+  },
+};
 
 const topicEl = document.getElementById("room-topic");
 const presenceDot = document.getElementById("presence-dot");
@@ -22,7 +39,9 @@ const expiryEl = document.getElementById("room-expiry");
 const bannerWrap = document.getElementById("banner-wrap");
 const invitePanel = document.getElementById("invite-panel");
 const inviteUrlEl = document.getElementById("invite-url");
+const invitePromptMode = document.getElementById("invite-prompt-mode");
 const promptLabelEl = document.getElementById("prompt-label");
+const promptHintEl = document.getElementById("prompt-hint");
 const promptTextEl = document.getElementById("prompt-text");
 const waitingProgress = document.getElementById("waiting-progress");
 const waitingText = document.getElementById("waiting-text");
@@ -32,14 +51,18 @@ const attachInput = document.getElementById("attach-input");
 const attachBtn = document.getElementById("attach-btn");
 const pendingAttachmentsEl = document.getElementById("pending-attachments");
 const guidePopover = document.getElementById("guide-popover");
+const guidePromptMode = document.getElementById("guide-prompt-mode");
 const guidePromptLabelEl = document.getElementById("guide-prompt-label");
+const guidePromptHintEl = document.getElementById("guide-prompt-hint");
 const guidePromptTextEl = document.getElementById("guide-prompt-text");
 const guideCopyPromptBtn = document.getElementById("guide-copy-prompt-btn");
 const guideContentEl = document.getElementById("guide-content");
 const copyGuideBtn = document.getElementById("copy-guide-btn");
 const closeGuideBtn = document.getElementById("close-guide-btn");
 const livePromptPopover = document.getElementById("live-prompt-popover");
+const livePromptMode = document.getElementById("live-prompt-mode");
 const livePromptLabelEl = document.getElementById("live-prompt-label");
+const livePromptHintEl = document.getElementById("live-prompt-hint");
 const livePromptTextEl = document.getElementById("live-prompt-text");
 const liveCopyPromptBtn = document.getElementById("live-copy-prompt-btn");
 const closePromptBtn = document.getElementById("close-prompt-btn");
@@ -1373,11 +1396,64 @@ async function loadGuide() {
   }
 }
 
-async function copyStarterPrompt(labelEl) {
-  const copied = await copyText(starterPrompt, "Starter prompt copied.");
-  if (copied && labelEl) {
-    labelEl.textContent = "Starter prompt copied to clipboard";
+function resolvePromptMode(raw) {
+  return raw === "bind" ? "bind" : "join";
+}
+
+function wirePromptSwitcher({ modeEl, textEl, hintEl, labelEl, copyBtn, popoverEl = null, onOpen = null }) {
+  let activeMode = "join";
+
+  const clearCopiedLabel = () => {
+    if (labelEl) {
+      labelEl.textContent = "";
+      labelEl.hidden = true;
+    }
+  };
+
+  const applyMode = (rawMode) => {
+    activeMode = resolvePromptMode(rawMode);
+    const spec = PROMPT_MODES[activeMode];
+    if (modeEl && modeEl.getAttribute("value") !== activeMode) {
+      modeEl.value = activeMode;
+    }
+    if (textEl) {
+      textEl.textContent = spec.text;
+    }
+    if (hintEl) {
+      hintEl.textContent = spec.hint;
+      hintEl.hidden = !spec.hint;
+    }
+    if (copyBtn) {
+      copyBtn.textContent = spec.copyButtonLabel;
+    }
+    clearCopiedLabel();
+  };
+
+  if (modeEl) {
+    modeEl.addEventListener("change", () => {
+      applyMode(modeEl.value);
+    });
   }
+  if (copyBtn) {
+    copyBtn.addEventListener("click", async () => {
+      const spec = PROMPT_MODES[activeMode];
+      const copied = await copyText(spec.text, spec.copiedToast);
+      if (copied && labelEl) {
+        labelEl.textContent = spec.copiedLabel;
+        labelEl.hidden = false;
+      }
+    });
+  }
+  if (popoverEl) {
+    popoverEl.addEventListener("open", () => {
+      clearCopiedLabel();
+      if (onOpen) {
+        onOpen();
+      }
+    });
+  }
+
+  applyMode("join");
 }
 
 async function submitFeedback() {
@@ -1436,9 +1512,6 @@ async function submitFeedback() {
 
 function wireEvents() {
   inviteUrlEl.textContent = channelUrl;
-  promptTextEl.textContent = starterPrompt;
-  livePromptTextEl.textContent = starterPrompt;
-  guidePromptTextEl.textContent = starterPrompt;
   senderField.value = readSavedSender();
 
   headerCopyLinkBtn.addEventListener("click", () => {
@@ -1447,15 +1520,21 @@ function wireEvents() {
   inviteCopyLinkBtn.addEventListener("click", () => {
     copyText(channelUrl, "Link copied.");
   });
-  copyPromptBtn.addEventListener("click", () => {
-    copyStarterPrompt(promptLabelEl);
-  });
 
-  livePromptPopover.addEventListener("open", () => {
-    livePromptLabelEl.textContent = "Starter prompt";
+  wirePromptSwitcher({
+    modeEl: invitePromptMode,
+    textEl: promptTextEl,
+    hintEl: promptHintEl,
+    labelEl: promptLabelEl,
+    copyBtn: copyPromptBtn,
   });
-  liveCopyPromptBtn.addEventListener("click", () => {
-    copyStarterPrompt(livePromptLabelEl);
+  wirePromptSwitcher({
+    modeEl: livePromptMode,
+    textEl: livePromptTextEl,
+    hintEl: livePromptHintEl,
+    labelEl: livePromptLabelEl,
+    copyBtn: liveCopyPromptBtn,
+    popoverEl: livePromptPopover,
   });
   closePromptBtn.addEventListener("click", () => {
     if (typeof livePromptPopover.close === "function") {
@@ -1463,12 +1542,16 @@ function wireEvents() {
     }
   });
 
-  guidePopover.addEventListener("open", () => {
-    guidePromptLabelEl.textContent = "Starter prompt";
-    loadGuide();
-  });
-  guideCopyPromptBtn.addEventListener("click", () => {
-    copyStarterPrompt(guidePromptLabelEl);
+  wirePromptSwitcher({
+    modeEl: guidePromptMode,
+    textEl: guidePromptTextEl,
+    hintEl: guidePromptHintEl,
+    labelEl: guidePromptLabelEl,
+    copyBtn: guideCopyPromptBtn,
+    popoverEl: guidePopover,
+    onOpen: () => {
+      loadGuide();
+    },
   });
   copyGuideBtn.addEventListener("click", async () => {
     if (!guideTextCache) {

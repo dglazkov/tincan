@@ -55,6 +55,13 @@ commit = "7db96168d98b69e47a2e40d3ac3fc9280e1e813f"
 parts = ["google", "store", "server", "auth", "telemetry", "product", "widget", "probe", "chrome", "load", "usage", "releases", "store-web"]
 
 [[test]]
+name = "rules"
+run = "node --test tests/rules/store.test.mjs"
+covers = ["firestore.rules", "storage.rules", "tests/rules/**", "crux/store-web/rules-test.mjs"]
+tools = ["node --version"]
+limit = "2m"
+
+[[test]]
 name = "cargo"
 run = "cargo test"
 covers = ["**"]

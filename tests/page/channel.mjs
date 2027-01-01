@@ -157,6 +157,8 @@ test("channel HTML hides messages, emits no telemetry, renders live person and c
   const guideText = await page.locator("#guide-content").innerText();
   assert.ok(guideText.includes("Reverie"));
   assert.equal(/wing commander/i.test(guideText), false);
+  const guideAlign = await page.evaluate(() => getComputedStyle(document.getElementById("guide-content")).textAlign);
+  assert.ok(guideAlign === "start" || guideAlign === "left", `expected left-aligned guide text, got ${guideAlign}`);
   await page.locator("#close-guide-btn").click();
 
   assert.deepEqual(telemetryRequests, [], "channel room must stay telemetry-free throughout interaction");

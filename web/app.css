@@ -624,6 +624,7 @@ pre {
   flex-direction: column;
   gap: var(--blazer-space-3);
   min-width: 0;
+  text-align: start;
 }
 
 .guide-head {

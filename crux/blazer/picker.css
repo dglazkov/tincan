@@ -1,0 +1,51 @@
+/* What a picker draws beside the field's box (crux#217): its mark at the box's end, and its popover, which floats. Each
+   picker says its popover's values in its own sheet, `--_shadow` among them, as float.css draws its shadow. */
+.control {
+  padding-inline-end: var(--_mark-reach);
+}
+:host {
+  --_mark-reach: 34px;
+}
+.mark {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  display: grid;
+  place-items: center;
+  width: var(--_mark-reach);
+  color: var(--_placeholder);
+  pointer-events: none;
+}
+.mark svg {
+  width: 16px;
+  height: 16px;
+}
+:host([open]) .control {
+  outline: 2px solid var(--_ring);
+  outline-offset: 2px;
+}
+.popover {
+  position: fixed;
+  inset: auto;
+  box-sizing: border-box;
+  margin: 0;
+  padding: var(--_popover-padding);
+  overflow: visible;
+  border: 0;
+  border-radius: var(--_popover-radius);
+  background-color: var(--_popover-fill);
+  color: var(--_ink);
+  font-family: var(--blazer-type-family-sans);
+  font-size: var(--blazer-type-size-body);
+  line-height: var(--blazer-type-line-body);
+  transition:
+    opacity var(--blazer-motion-duration-quick) var(--blazer-motion-easing-quick),
+    translate var(--blazer-motion-duration-quick) var(--blazer-motion-easing-quick);
+}
+.popover:focus { outline: none; }
+@starting-style {
+  .popover:popover-open { opacity: 0; translate: 0 4px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .popover { transition: none; }
+}

@@ -1,0 +1,103 @@
+:host([hidden]) { display: none; }
+:host([disabled]), :host(:disabled), :host([state]) { pointer-events: none; }
+.control {
+  position: relative;
+  display: inline-flex;
+  box-sizing: border-box;
+  max-width: 100%;
+  height: var(--_height);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--_radius);
+  background: none;
+  font: inherit;
+  text-decoration: none;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.face {
+  transition:
+    background-color var(--blazer-motion-duration-state),
+    box-shadow var(--blazer-motion-duration-state),
+    color var(--blazer-motion-duration-state),
+    transform var(--blazer-motion-duration-press) var(--blazer-motion-easing-spring);
+}
+:host([disabled]) .face, :host(:disabled) .face { opacity: var(--blazer-state-disabled); }
+:host([disabled]) .control, :host(:disabled) .control { cursor: default; }
+.control:focus { outline: none; }
+.control:focus-visible, :host([state="focus"]) .control {
+  outline: 2px solid var(--_ring);
+  outline-offset: 2px;
+}
+.target {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: max(100%, var(--_target));
+  height: max(100%, var(--_target));
+  transform: translate(-50%, -50%);
+}
+.layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-radius: inherit;
+  pointer-events: none;
+  transition: background-color var(--blazer-motion-duration-state);
+  container-type: size;
+}
+@media (hover: hover) {
+  .control:hover .layer { background-color: color-mix(in srgb, currentColor calc(var(--blazer-state-hover) * 100%), transparent); }
+}
+:host([state="hover"]) .layer { background-color: color-mix(in srgb, currentColor calc(var(--blazer-state-hover) * 100%), transparent); }
+.control:active .layer, :host([state="pressed"]) .layer {
+  background-color: color-mix(in srgb, currentColor calc(var(--blazer-state-pressed) * 100%), transparent);
+}
+.ripple, :host([state="pressed"]) .layer::after {
+  position: absolute;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: var(--blazer-motion-ripple-opacity);
+  pointer-events: none;
+}
+.ripple {
+  --_across: max(100cqw, 100cqh);
+  top: calc(50% - var(--_across) / 2);
+  left: calc(50% - var(--_across) / 2);
+  width: var(--_across);
+  height: var(--_across);
+  transform: scale(0);
+  animation: blazer-ripple var(--blazer-motion-duration-ripple) var(--blazer-motion-easing-ripple) forwards;
+}
+:host([state="pressed"]) .layer::after {
+  content: "";
+  top: 50%;
+  left: 50%;
+  width: 60%;
+  aspect-ratio: 1;
+  opacity: calc(var(--blazer-motion-ripple-opacity) / 2);
+  transform: translate(-50%, -50%);
+}
+@keyframes blazer-ripple {
+  to { transform: scale(var(--blazer-motion-ripple-scale)); opacity: 0; }
+}
+.label {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+::slotted([slot="icon"]) {
+  position: relative;
+  flex: none;
+  width: var(--_icon);
+  height: var(--_icon);
+}
+@media (prefers-reduced-motion: reduce) {
+  .face, .layer { transition: none; }
+  .ripple, :host([state="pressed"]) .layer::after { display: none; }
+}

@@ -1,0 +1,185 @@
+:host {
+  --_height: var(--blazer-slider-height, 30px);
+  --_target: var(--blazer-slider-target, 48px);
+  --_gap: var(--blazer-slider-gap, var(--blazer-space-2));
+  --_track: var(--blazer-slider-track, 4px);
+  --_off: var(--blazer-slider-off, var(--blazer-color-line-strong));
+  --_on: var(--blazer-slider-on, var(--blazer-color-accent-fill));
+  --_across: var(--blazer-slider-thumb-size, 18px);
+  --_thumb: var(--blazer-slider-thumb, var(--blazer-color-accent-fill));
+  --_halo: var(--blazer-slider-halo, 30px);
+  --_ring: var(--blazer-slider-ring, var(--blazer-color-accent));
+  --_label-size: var(--blazer-slider-label-size, var(--blazer-type-size-label));
+  --_label-line: var(--blazer-slider-label-line, var(--blazer-type-line-label));
+  --_label-weight: var(--blazer-slider-label-weight, var(--blazer-type-weight-strong));
+  --_label-ink: var(--blazer-slider-label-ink, var(--blazer-color-ink));
+  --_value-size: var(--blazer-slider-value-size, var(--blazer-type-size-label));
+  --_value-line: var(--blazer-slider-value-line, var(--blazer-type-line-label));
+  --_value-ink: var(--blazer-slider-value-ink, var(--blazer-color-ink-2));
+  display: block;
+  max-width: 100%;
+  font-family: var(--blazer-type-family-sans);
+}
+:host([hidden]) { display: none; }
+:host([disabled]), :host(:disabled), :host([state]) { pointer-events: none; }
+:host([disabled]), :host(:disabled) { opacity: var(--blazer-state-disabled); }
+.slider {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: "rail value";
+  align-items: center;
+  column-gap: var(--_gap);
+}
+.slider[data-labelled] { grid-template-areas: "label value" "rail rail"; }
+.label {
+  grid-area: label;
+  overflow: hidden;
+  color: var(--_label-ink);
+  font-size: var(--_label-size);
+  font-weight: var(--_label-weight);
+  line-height: var(--_label-line);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Painted before the label, whose clip would give the words a group of their own to paint, and as its box and a shadow of
+   nothing 4 past it, where a glyph's ink may reach past the slider's own end, so that what it paints is its room and not its
+   words, with nothing laid out wider: words a page sets each frame had Chrome build the page's layers again (crux#488). Grid
+   items paint in their order. */
+.value {
+  order: -1;
+  grid-area: value;
+  background-image: linear-gradient(transparent, transparent);
+  box-shadow: 0 0 0 var(--blazer-space-1) transparent;
+  min-width: 4ch;
+  color: var(--_value-ink);
+  font-size: var(--_value-size);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--_value-line);
+  text-align: end;
+  white-space: nowrap;
+}
+/* Where it is typed in (crux#485): the box of typed.css stands where its value is, which keeps its room. */
+/* Over the control's reach, which a 48 high touch target takes 9 above its track, so that a press on the value is its own. */
+.slider[data-typed] .value {
+  position: relative;
+  z-index: 2;
+  cursor: text;
+}
+/* As wide as the value's room, and 2ch more toward the label or track, sizing nothing, so that nothing moves as it opens. */
+.typed {
+  grid-area: value;
+  align-self: center;
+  justify-self: end;
+  width: 0;
+  min-width: calc(100% + 2ch);
+  margin-inline-start: -2ch;
+}
+:host([typing]) .value, :host([state="typing"]) .value { visibility: hidden; }
+.rail {
+  position: relative;
+  grid-area: rail;
+  display: block;
+  min-width: 0;
+  height: var(--_height);
+}
+.control {
+  position: absolute;
+  z-index: 1;
+  top: 50%;
+  left: 0;
+  box-sizing: border-box;
+  width: 100%;
+  height: max(100%, var(--_target));
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  opacity: 0;
+  appearance: none;
+  cursor: pointer;
+  touch-action: pan-y;
+  transform: translateY(-50%);
+  -webkit-tap-highlight-color: transparent;
+}
+.control:disabled { cursor: default; }
+/* The input's own thumb is as wide as the one drawn, as where a press lands is worked out from it. */
+.control::-webkit-slider-runnable-track { height: 100%; }
+.control::-webkit-slider-thumb {
+  box-sizing: border-box;
+  width: var(--_across);
+  height: 100%;
+  border: 0;
+  appearance: none;
+}
+.control::-moz-range-thumb {
+  box-sizing: border-box;
+  width: var(--_across);
+  height: 100%;
+  border: 0;
+}
+.track, .lead {
+  position: absolute;
+  top: calc(50% - var(--_track) / 2);
+  inset-inline-start: 0;
+  width: 100%;
+  height: var(--_track);
+  border-radius: calc(var(--_track) / 2);
+  background-color: var(--_off);
+}
+.lead {
+  width: calc(var(--_across) / 2);
+  border-start-end-radius: 0;
+  border-end-end-radius: 0;
+  background-color: var(--_on);
+}
+.travel {
+  position: absolute;
+  top: 0;
+  left: calc(var(--_across) / 2);
+  width: calc(100% - var(--_across));
+  height: 100%;
+  overflow: visible;
+}
+:host(:dir(rtl)) .travel { transform: scaleX(-1); }
+.fill {
+  stroke: var(--_on);
+  stroke-width: var(--_track);
+}
+/* A dash of no length along all the travel, its round cap the disc, moved by its offset alone (crux#488). */
+.dot {
+  fill: none;
+  stroke-linecap: round;
+  stroke-dasharray: 0 200;
+}
+.halo {
+  stroke: var(--_thumb);
+  stroke-width: var(--_halo);
+  opacity: 0;
+  transition: opacity var(--blazer-motion-duration-state);
+}
+.thumb {
+  stroke: var(--_thumb);
+  stroke-width: var(--_across);
+  transition: stroke-width var(--blazer-motion-duration-press) var(--blazer-motion-easing-spring);
+}
+/* 2 wide, 2 out from the thumb: a disc 8 wider than it, a disc 4 wider masked out. */
+.ring {
+  display: none;
+  stroke: var(--_ring);
+  stroke-width: calc(var(--_across) + 8px);
+}
+.hole {
+  stroke: black;
+  stroke-width: calc(var(--_across) + 4px);
+}
+@media (hover: hover) {
+  .control:hover:enabled ~ .travel .halo { opacity: var(--blazer-state-hover); }
+}
+:host([state="hover"]) .halo { opacity: var(--blazer-state-hover); }
+.control:active:enabled ~ .travel .halo, :host([state="pressed"]) .halo { opacity: var(--blazer-state-pressed); }
+.control:active:enabled ~ .travel .thumb, :host([state="pressed"]) .thumb { stroke-width: calc(var(--_across) * var(--blazer-motion-press-thumb)); }
+.control:focus-visible ~ .travel .ring, :host([state="focus"]) .ring { display: inline; }
+@media (prefers-reduced-motion: reduce) {
+  .halo, .thumb { transition: none; }
+  .control:active:enabled ~ .travel .thumb, :host([state="pressed"]) .thumb { stroke-width: var(--_across); }
+}

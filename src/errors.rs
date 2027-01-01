@@ -211,14 +211,9 @@ pub fn markdown_error(
     resp
 }
 
-/// Builds a concise HTML error view for browser `Accept: text/html` page navigations.
+/// Builds a Blazer HTML error view for browser `Accept: text/html` page navigations.
 pub fn html_error(status: StatusCode, heading: &str, message: &str) -> Response<Body> {
-    let code = status.as_u16();
-    let heading_esc = escape_html(heading);
-    let message_esc = escape_html(message);
-    let html = format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{code} {heading_esc} - Tin Can</title>\n</head>\n<body>\n<h1>{heading_esc}</h1>\n<p>{message_esc}</p>\n<p><a href=\"/\">Return to Tin Can</a></p>\n</body>\n</html>\n"
-    );
+    let html = crate::guides::error_html(status.as_u16(), heading, message);
     let mut resp = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
@@ -226,21 +221,6 @@ pub fn html_error(status: StatusCode, heading: &str, message: &str) -> Response<
         .expect("html error response");
     apply_security_headers(resp.headers_mut());
     resp
-}
-
-fn escape_html(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 fn default_summary(status: StatusCode) -> &'static str {

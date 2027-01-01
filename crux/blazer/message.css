@@ -1,0 +1,121 @@
+:host {
+  --_radius: var(--blazer-message-radius, var(--blazer-radius-card));
+  --_corner: var(--blazer-message-corner, var(--blazer-radius-badge));
+  --_padding-block: var(--blazer-message-padding-block, var(--blazer-space-2));
+  --_padding-inline: var(--blazer-message-padding-inline, var(--blazer-space-3));
+  --_air: var(--blazer-message-air, var(--blazer-space-1));
+  --_gap: var(--blazer-message-gap, var(--blazer-space-2));
+  --_width: var(--blazer-message-width, 82%);
+  --_size: var(--blazer-message-font-size, var(--blazer-type-size-body));
+  --_line-height: var(--blazer-message-line-height, var(--blazer-type-line-body));
+  --_note-size: var(--blazer-message-caption-size, var(--blazer-type-size-caption));
+  --_note-line: var(--blazer-message-caption-line, var(--blazer-type-line-caption));
+  --_note-ink: var(--blazer-message-caption-ink, var(--blazer-color-ink-2));
+  --_who-ink: var(--blazer-message-who-ink, var(--blazer-color-ink-2));
+  --_when-ink: var(--blazer-message-when-ink, var(--blazer-color-ink-3));
+  --_ink: var(--blazer-message-ink, var(--blazer-color-ink));
+  --_fill: var(--blazer-message-fill, var(--blazer-color-sunk));
+  --_ring: var(--blazer-message-ring, var(--blazer-color-robot));
+  --_track: var(--blazer-message-ring-track, var(--blazer-color-line-strong));
+  display: block;
+  min-width: 0;
+  /* How wide its words may be is of its own width, not the window's, as a thread in a narrow column is a phone's. */
+  container-type: inline-size;
+}
+:host([hidden]) { display: none; }
+:host([working]) { --_fill: var(--blazer-message-working-fill, var(--blazer-color-robot-wash)); }
+:host([own]) {
+  --_ink: var(--blazer-message-own-ink, var(--blazer-color-ink));
+  --_fill: var(--blazer-message-own-fill, var(--blazer-color-accent-wash));
+}
+.message {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--_air);
+  font-family: var(--blazer-type-family-sans);
+}
+:host([own]) .message { align-items: flex-end; }
+.head {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: var(--_gap);
+  max-width: 100%;
+  color: var(--_when-ink);
+  font-size: var(--_note-size);
+  line-height: var(--_note-line);
+  overflow-wrap: anywhere;
+}
+.who {
+  color: var(--_who-ink);
+  font-weight: var(--blazer-type-weight-strong);
+}
+.when { font-variant-numeric: tabular-nums; }
+.bubble {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: var(--_width);
+  padding: var(--_padding-block) var(--_padding-inline);
+  /* The corner toward whoever said it is the small one. */
+  border-radius: var(--_radius);
+  border-start-start-radius: var(--_corner);
+  background-color: var(--_fill);
+  color: var(--_ink);
+  font-size: var(--_size);
+  line-height: var(--_line-height);
+  overflow-wrap: anywhere;
+  transition:
+    background-color var(--blazer-motion-duration-state),
+    color var(--blazer-motion-duration-state);
+}
+:host([own]) .bubble {
+  border-start-start-radius: var(--_radius);
+  border-start-end-radius: var(--_corner);
+}
+.words {
+  display: flex;
+  gap: var(--_gap);
+  max-width: 100%;
+}
+.said {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+::slotted(p) { margin-block: 0; }
+::slotted(p:nth-of-type(n + 2)) { margin-block-start: var(--_gap); }
+::slotted([slot="caption"]) {
+  display: block;
+  margin-block-start: var(--_air);
+  color: var(--_note-ink);
+  font-size: var(--_note-size);
+  line-height: var(--_note-line);
+}
+/* By its own parameter, as a button's `--_gap` is the one its element has. */
+::slotted([slot="action"]) {
+  margin-block-start: var(--blazer-message-gap, var(--blazer-space-2));
+}
+/* The ring stands on the first line's middle. */
+.ring {
+  box-sizing: border-box;
+  flex: none;
+  width: var(--blazer-progress-size, 16px);
+  height: var(--blazer-progress-size, 16px);
+  margin-block-start: calc((var(--_line-height) - var(--blazer-progress-size, 16px)) / 2);
+  border: var(--blazer-progress-stroke, 2px) solid var(--_track);
+  border-top-color: var(--_ring);
+  border-radius: 50%;
+  animation: blazer-message-turn var(--blazer-progress-turn, 900ms) linear infinite;
+}
+@keyframes blazer-message-turn {
+  to { transform: rotate(1turn); }
+}
+@container (max-width: 479.98px) {
+  .bubble { max-width: var(--blazer-message-width, 92%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .bubble { transition: none; }
+  .ring { animation: none; border-color: var(--_ring); }
+}

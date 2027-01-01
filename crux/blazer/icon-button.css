@@ -1,0 +1,53 @@
+:host {
+  --_radius: var(--blazer-icon-button-radius, var(--blazer-radius-chip));
+  --_height: var(--blazer-icon-button-size, 32px);
+  --_target: var(--blazer-icon-button-target, 48px);
+  --_icon: var(--blazer-icon-button-icon, 16px);
+  --_ring: var(--blazer-icon-button-ring, var(--blazer-color-accent));
+  --_ink: var(--blazer-icon-button-ink, var(--blazer-color-ink));
+  --_fill: var(--blazer-icon-button-fill, var(--blazer-color-surface));
+  --_line: var(--blazer-icon-button-line, var(--blazer-color-line-strong));
+  --_hover-line: var(--blazer-icon-button-hover-line, var(--blazer-color-ink-3));
+  display: inline-flex;
+  vertical-align: middle;
+}
+:host([kind="primary"]) {
+  --_ink: var(--blazer-icon-button-primary-ink, var(--blazer-color-on-accent));
+  --_fill: var(--blazer-icon-button-primary-fill, var(--blazer-color-accent-fill));
+  --_line: var(--_fill);
+  --_hover-line: var(--_fill);
+}
+:host([kind="subtle"]) {
+  --_ink: var(--blazer-icon-button-subtle-ink, var(--blazer-color-ink-2));
+  --_fill: transparent;
+  --_line: transparent;
+  --_hover-line: var(--blazer-icon-button-subtle-hover-line, var(--blazer-color-line-strong));
+}
+:host([kind="danger"]) {
+  --_ink: var(--blazer-icon-button-danger-ink, var(--blazer-color-on-bad));
+  --_fill: var(--blazer-icon-button-danger-fill, var(--blazer-color-bad-ink));
+  --_line: var(--_fill);
+  --_hover-line: var(--_fill);
+}
+.control { width: var(--_height); }
+.face {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  border-radius: var(--_radius);
+  background-color: var(--_fill);
+  box-shadow: inset 0 0 0 1px var(--_line);
+  color: var(--_ink);
+}
+@media (hover: hover) {
+  :host(:not([pending])) .control:hover .face { box-shadow: inset 0 0 0 1px var(--_hover-line); }
+}
+:host([state="hover"]) .face { box-shadow: inset 0 0 0 1px var(--_hover-line); }
+.control:active .face, :host([state="pressed"]) .face { transform: scale(var(--blazer-motion-press-button)); }
+@media (prefers-reduced-motion: reduce) {
+  .control:active .face, :host([state="pressed"]) .face { transform: none; }
+}

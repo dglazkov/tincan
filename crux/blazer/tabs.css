@@ -1,0 +1,254 @@
+:host {
+  --_height: var(--blazer-tabs-height, 48px);
+  --_target: var(--blazer-tabs-target, 48px);
+  --_radius: var(--blazer-tabs-radius, var(--blazer-radius-chip));
+  --_tint-height: var(--blazer-tabs-tint-height, 32px);
+  --_tint-inset: var(--blazer-tabs-tint-inset, var(--blazer-space-1));
+  --_padding: var(--blazer-tabs-padding, var(--blazer-space-3));
+  --_gap: var(--blazer-tabs-gap, var(--blazer-space-1));
+  --_size: var(--blazer-tabs-font-size, var(--blazer-type-size-label));
+  --_line-height: var(--blazer-tabs-line-height, var(--blazer-type-line-label));
+  --_weight: var(--blazer-tabs-weight, var(--blazer-type-weight-regular));
+  --_selected-weight: var(--blazer-tabs-selected-weight, var(--blazer-type-weight-strong));
+  --_ink: var(--blazer-tabs-ink, var(--blazer-color-ink-2));
+  --_selected-ink: var(--blazer-tabs-selected-ink, var(--blazer-color-ink));
+  --_count-ink: var(--blazer-tabs-count-ink, var(--blazer-color-ink-3));
+  --_count-size: var(--blazer-tabs-count-font-size, var(--blazer-type-size-badge));
+  --_indicator: var(--blazer-tabs-indicator, var(--blazer-color-ink));
+  --_indicator-height: var(--blazer-tabs-indicator-height, 3px);
+  --_indicator-radius: var(--blazer-tabs-indicator-radius, var(--blazer-radius-mark));
+  --_divider: var(--blazer-tabs-divider, var(--blazer-color-line));
+  --_ring: var(--blazer-tabs-ring, var(--blazer-color-accent));
+  display: inline-grid;
+  grid-template-columns: minmax(0, 1fr);
+  max-width: 100%;
+  vertical-align: middle;
+}
+.list {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  box-shadow: inset 0 -1px 0 var(--_divider);
+}
+.control {
+  flex: 1 1 0;
+  min-width: max-content;
+}
+.face {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: 0 var(--_padding);
+  border-radius: inherit;
+  color: var(--_ink);
+  font-family: var(--blazer-type-family-sans);
+  font-size: var(--_size);
+  font-weight: var(--_weight);
+  line-height: var(--_line-height);
+}
+.words {
+  position: relative;
+  display: flex;
+  align-items: baseline;
+  gap: var(--_gap);
+}
+.layer {
+  inset: auto var(--_tint-inset);
+  top: calc(50% - var(--_tint-height) / 2);
+  height: var(--_tint-height);
+}
+.word {
+  display: inline-flex;
+  flex-direction: column;
+  white-space: nowrap;
+}
+.word::after {
+  content: attr(data-word);
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  font-weight: var(--_selected-weight);
+}
+.count {
+  color: var(--_count-ink);
+  font-size: var(--_count-size);
+  font-weight: var(--_weight);
+  white-space: nowrap;
+}
+.indicator {
+  position: absolute;
+  top: calc(50% + var(--_height) / 2 - var(--_indicator-height));
+  left: 0;
+  width: 100%;
+  height: var(--_indicator-height);
+  border-radius: var(--_indicator-radius) var(--_indicator-radius) 0 0;
+  background-color: var(--_indicator);
+  opacity: 0;
+  pointer-events: none;
+  transition: background-color var(--blazer-motion-duration-slide);
+}
+.control[aria-selected="true"] { cursor: default; }
+.control[aria-selected="true"] .face { color: var(--_selected-ink); }
+.control[aria-selected="true"] .word { font-weight: var(--_selected-weight); }
+.control[aria-selected="true"] .indicator { opacity: 1; }
+.control[aria-selected="true"] .layer { background-color: transparent; }
+.control:focus-visible, :host([state="focus"]) .control { outline: none; }
+.control:focus-visible .layer, :host([state="focus"]) .control[aria-selected="true"] .layer {
+  outline: 2px solid var(--_ring);
+  outline-offset: -2px;
+}
+:host([state="pressed"]) .layer::after { display: none; }
+
+/* Matched-shape morphed dropdown trigger (crux#445, crux#447): flat 48px bar with bottom 1px hairline */
+.overflow-trigger {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--blazer-space-2);
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: var(--_height);
+  margin: 0;
+  padding: 0 var(--_padding);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: inset 0 -1px 0 var(--_divider);
+  color: var(--_selected-ink);
+  font-family: var(--blazer-type-family-sans);
+  font-size: var(--_size);
+  font-weight: var(--_selected-weight);
+  line-height: var(--_line-height);
+  text-align: start;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color var(--blazer-motion-duration-state);
+}
+:host([disabled]) .overflow-trigger {
+  opacity: var(--blazer-state-disabled);
+  cursor: default;
+}
+:host([state]) .overflow-trigger { cursor: default; }
+@media (hover: hover) {
+  .overflow-trigger:not(:disabled):hover {
+    background-color: color-mix(in srgb, var(--blazer-color-ink) calc(var(--blazer-state-hover) * 100%), transparent);
+  }
+}
+:host([state="hover"]) .overflow-trigger {
+  background-color: color-mix(in srgb, var(--blazer-color-ink) calc(var(--blazer-state-hover) * 100%), transparent);
+}
+.overflow-trigger:not(:disabled):active,
+:host([state="pressed"]) .overflow-trigger {
+  background-color: color-mix(in srgb, var(--blazer-color-ink) calc(var(--blazer-state-pressed) * 100%), transparent);
+}
+.overflow-trigger:focus { outline: none; }
+.overflow-trigger:focus-visible,
+.overflow-trigger[aria-expanded="true"],
+:host([state="focus"]) .overflow-trigger {
+  outline: 2px solid var(--_ring);
+  outline-offset: -2px;
+  border-radius: var(--_radius);
+}
+.overflow-value {
+  display: flex;
+  align-items: baseline;
+  gap: var(--_gap);
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+.overflow-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.overflow-count {
+  flex: none;
+  color: var(--_count-ink);
+  font-size: var(--_count-size);
+  font-weight: var(--_weight);
+  white-space: nowrap;
+}
+.overflow-chevron {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--_ink);
+}
+.overflow-chevron svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+  transition: transform var(--blazer-motion-duration-quick) var(--blazer-motion-easing-quick);
+}
+.overflow-trigger[aria-expanded="true"] .overflow-chevron svg {
+  transform: rotate(180deg);
+}
+
+/* Zero-height in-flow sizer mirroring tab widths/counts/selected-weight with 1px hysteresis */
+.sizer {
+  display: flex;
+  box-sizing: border-box;
+  min-width: 0;
+  height: 0;
+  border-inline-end: 1px solid transparent;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}
+.sizer-item {
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-width: max-content;
+  padding: 0 var(--_padding);
+  font-family: var(--blazer-type-family-sans);
+  font-size: var(--_size);
+  font-weight: var(--_weight);
+  line-height: var(--_line-height);
+}
+.sizer-words {
+  display: flex;
+  align-items: baseline;
+  gap: var(--_gap);
+}
+.sizer-word {
+  display: inline-flex;
+  flex-direction: column;
+  white-space: nowrap;
+}
+.sizer-word::after {
+  content: attr(data-word);
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  font-weight: var(--_selected-weight);
+}
+.sizer-count {
+  color: var(--_count-ink);
+  font-size: var(--_count-size);
+  font-weight: var(--_weight);
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .indicator,
+  .overflow-trigger,
+  .overflow-chevron svg { transition: none; }
+}

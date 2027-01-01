@@ -1,0 +1,30 @@
+:host([pending]) .control { cursor: default; }
+:host([pending]) .control:hover .layer,
+:host([pending]) .control:active .layer { background-color: transparent; }
+:host([pending]) .control:active .face { transform: none; }
+:host([pending]) .label,
+:host([pending]) ::slotted([slot="icon"]) { visibility: hidden; }
+.spinner {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+.ring {
+  display: block;
+  box-sizing: border-box;
+  width: var(--blazer-progress-size, 16px);
+  height: var(--blazer-progress-size, 16px);
+  border: var(--blazer-progress-stroke, 2px) solid color-mix(in srgb, currentColor 25%, transparent);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: blazer-action-turn var(--blazer-progress-turn, 900ms) linear infinite;
+}
+@keyframes blazer-action-turn {
+  to { transform: rotate(1turn); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ring { animation: none; border-color: currentColor; }
+}

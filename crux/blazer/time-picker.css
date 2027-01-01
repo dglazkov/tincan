@@ -1,0 +1,67 @@
+:host {
+  --_popover-radius: var(--blazer-time-picker-radius, var(--blazer-radius-float));
+  --_shadow: var(--blazer-time-picker-shadow, var(--blazer-shadow-float));
+  --_popover-fill: var(--blazer-time-picker-fill, var(--blazer-color-surface));
+  --_popover-padding: var(--blazer-time-picker-padding, var(--blazer-space-3));
+  --_offset: var(--blazer-time-picker-offset, 6px);
+  --_cell: var(--blazer-time-picker-cell, 36px);
+  --_cell-gap: var(--blazer-time-picker-cell-gap, 6px);
+  --_cell-ink: var(--blazer-time-picker-cell-ink, var(--blazer-color-ink));
+  --_cell-hover: var(--blazer-time-picker-cell-hover, color-mix(in srgb, var(--blazer-color-ink) calc(var(--blazer-state-hover) * 100%), transparent));
+  --_cell-ring: var(--blazer-time-picker-cell-ring, var(--blazer-color-accent));
+  --_chosen-fill: var(--blazer-time-picker-chosen-fill, var(--blazer-color-accent-fill));
+  --_chosen-ink: var(--blazer-time-picker-chosen-ink, var(--blazer-color-on-accent));
+  --_caption-ink: var(--blazer-time-picker-caption-ink, var(--blazer-color-ink-3));
+}
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 32px;
+  margin-bottom: var(--blazer-space-1);
+}
+.cells + .row { margin-top: var(--blazer-space-2); }
+.caption {
+  color: var(--_caption-ink);
+  font-size: var(--blazer-type-size-caption);
+  line-height: var(--blazer-type-line-caption);
+}
+.cells {
+  display: grid;
+  grid-template-columns: repeat(6, var(--_cell));
+  gap: var(--_cell-gap);
+}
+.cell {
+  display: grid;
+  place-items: center;
+  width: var(--_cell);
+  height: var(--_cell);
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background-color: transparent;
+  color: var(--_cell-ink);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color var(--blazer-motion-duration-quick),
+    color var(--blazer-motion-duration-quick);
+}
+@media (hover: hover) {
+  .cell:hover { background-color: var(--_cell-hover); }
+}
+.cell:focus { outline: none; }
+.cell:focus-visible {
+  outline: 2px solid var(--_cell-ring);
+  outline-offset: 1px;
+}
+.cell[aria-pressed="true"] {
+  background-color: var(--_chosen-fill);
+  color: var(--_chosen-ink);
+  font-weight: var(--blazer-type-weight-strong);
+}
+@media (prefers-reduced-motion: reduce) {
+  .cell { transition: none; }
+}

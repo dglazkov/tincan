@@ -1,0 +1,53 @@
+:host {
+  --_radius: var(--blazer-surface-radius, var(--blazer-radius-card));
+  --_padding: var(--blazer-surface-padding, var(--blazer-space-4));
+  --_fill: var(--blazer-surface-fill, var(--blazer-color-surface));
+  --_ink: var(--blazer-surface-ink, var(--blazer-color-ink));
+  --_line: var(--blazer-surface-line, var(--blazer-color-line));
+  --_shadow: none;
+  /* Held to a height, by the page's height or max-height on it, its body scrolls and its header and footer stay. */
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 0;
+  border-radius: var(--_radius);
+}
+:host([hidden]) { display: none; }
+:host([kind="float"]) {
+  --_line: transparent;
+  --_shadow: var(--blazer-surface-shadow, var(--blazer-shadow-float));
+}
+.surface {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--_line);
+  border-radius: var(--_radius);
+  background-color: var(--_fill);
+  background-clip: padding-box;
+  color: var(--_ink);
+}
+.body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: var(--_padding);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+/* A thread alone in it has its own air, and its feed scrolls in place of the body. */
+.body[data-thread] {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+.body[data-thread] ::slotted(*) { flex: 1 1 auto; }
+.header, .footer { flex: none; }
+/* Their air is theirs and not what they hold's, whose own margin a component keeps; with nothing in one, it has none. */
+.header[data-held] { padding: var(--_padding) var(--_padding) 0; }
+.footer[data-held] { padding: 0 var(--_padding) var(--_padding); }

@@ -1,0 +1,8 @@
+/* What floats over the page (crux#198): the snackbar's box, the floating action's face, a picker's popover and the surface's box
+   where it floats, each the part of its own that floats, and the one shadow of blazer's for what floats, `--blazer-shadow-float`, its edge with it, as nerd's board draws
+   it. Each says `--_shadow` in its own sheet, its parameter falling back on that value, so that this is the one place a
+   shadow is drawn, and none where the value is not set (crux#199). Every project's values have it, as `blazer build` writes
+   it where a values file names none (crux#200). */
+.snackbar, .face, .popover, .surface {
+  box-shadow: var(--_shadow);
+}

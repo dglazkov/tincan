@@ -1,0 +1,58 @@
+:host {
+  --_radius: var(--blazer-badge-radius, var(--blazer-radius-badge));
+  --_padding: var(--blazer-badge-padding, 6px);
+  --_size: var(--blazer-badge-font-size, var(--blazer-type-size-badge));
+  --_line-height: var(--blazer-badge-line-height, var(--blazer-type-line-badge));
+  --_weight: var(--blazer-badge-weight, var(--blazer-type-weight-strong));
+  --_ink: var(--blazer-badge-ink, var(--blazer-color-ink-3));
+  --_fill: var(--blazer-badge-fill, var(--blazer-color-sunk));
+  display: inline-flex;
+  max-width: 100%;
+  vertical-align: middle;
+}
+:host([hidden]) { display: none; }
+:host([kind="accent"]) {
+  --_ink: var(--blazer-badge-accent-ink, var(--blazer-color-accent-ink));
+  --_fill: var(--blazer-badge-accent-fill, var(--blazer-color-accent-wash));
+}
+:host([kind="good"]) {
+  --_ink: var(--blazer-badge-good-ink, var(--blazer-color-good-ink));
+  --_fill: var(--blazer-badge-good-fill, var(--blazer-color-good-wash));
+}
+:host([kind="warn"]) {
+  --_ink: var(--blazer-badge-warn-ink, var(--blazer-color-warn-ink));
+  --_fill: var(--blazer-badge-warn-fill, var(--blazer-color-warn-wash));
+}
+:host([kind="bad"]) {
+  --_ink: var(--blazer-badge-bad-ink, var(--blazer-color-bad-ink));
+  --_fill: var(--blazer-badge-bad-fill, var(--blazer-color-bad-wash));
+}
+:host([kind="robot"]) {
+  --_ink: var(--blazer-badge-robot-ink, var(--blazer-color-robot-ink));
+  --_fill: var(--blazer-badge-robot-fill, var(--blazer-color-robot-wash));
+}
+:host([kind="brief"]) {
+  --_ink: var(--blazer-badge-brief-ink, var(--blazer-color-on-brief));
+  --_fill: var(--blazer-badge-brief-fill, var(--blazer-color-brief-fill));
+}
+.badge {
+  box-sizing: border-box;
+  min-width: 0;
+  overflow: hidden;
+  padding: 0 var(--_padding);
+  border-radius: var(--_radius);
+  background-color: var(--_fill);
+  color: var(--_ink);
+  font-family: var(--blazer-type-family-sans);
+  font-size: var(--_size);
+  font-weight: var(--_weight);
+  line-height: var(--_line-height);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition:
+    background-color var(--blazer-motion-duration-state),
+    color var(--blazer-motion-duration-state);
+}
+@media (prefers-reduced-motion: reduce) {
+  .badge { transition: none; }
+}

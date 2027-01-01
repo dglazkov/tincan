@@ -1,0 +1,121 @@
+:host {
+  --_radius: var(--blazer-list-row-radius, 0);
+  --_height: auto;
+  --_target: var(--blazer-list-row-target, 48px);
+  --_padding: var(--blazer-list-row-padding, 13px);
+  --_side: var(--blazer-list-row-side, var(--blazer-space-4));
+  --_gap: var(--blazer-list-row-gap, var(--blazer-space-3));
+  --_air: var(--blazer-list-row-air, var(--blazer-space-1));
+  --_icon: var(--blazer-list-row-icon, 36px);
+  --_size: var(--blazer-list-row-font-size, var(--blazer-type-size-row));
+  --_line-height: var(--blazer-list-row-line-height, var(--blazer-type-line-row));
+  --_lines: var(--blazer-list-row-title-lines, 1);
+  --_weight: var(--blazer-list-row-weight, var(--blazer-type-weight-regular));
+  --_ink: var(--blazer-list-row-ink, var(--blazer-color-ink-2));
+  --_note-size: var(--blazer-list-row-description-size, var(--blazer-type-size-label));
+  --_note-line: var(--blazer-list-row-description-line, var(--blazer-type-line-label));
+  --_note-ink: var(--blazer-list-row-description-ink, var(--blazer-color-ink-3));
+  --_over-air: var(--blazer-list-row-overline-air, 2px);
+  --_over-size: var(--blazer-list-row-overline-size, var(--blazer-type-size-caption));
+  --_over-line: var(--blazer-list-row-overline-line, var(--blazer-type-line-caption));
+  --_over-weight: var(--blazer-list-row-overline-weight, var(--blazer-type-weight-strong));
+  --_over-ink: var(--blazer-list-row-overline-ink, var(--blazer-color-ink-3));
+  --_fill: var(--blazer-list-row-fill, var(--blazer-color-surface));
+  --_line: var(--blazer-list-row-line, var(--blazer-color-line));
+  --_ring: var(--blazer-list-row-ring, var(--blazer-color-accent));
+  --_dot: var(--blazer-list-row-dot, 7px);
+  --_dot-fill: var(--blazer-list-row-dot-fill, var(--blazer-color-accent));
+  display: block;
+  max-width: 100%;
+}
+:host([unread]) {
+  --_weight: var(--blazer-list-row-unread-weight, var(--blazer-type-weight-strong));
+  --_ink: var(--blazer-list-row-unread-ink, var(--blazer-color-ink));
+  --_note-ink: var(--blazer-list-row-unread-description-ink, var(--blazer-color-ink-2));
+}
+.control {
+  display: flex;
+  width: 100%;
+  min-height: var(--_target);
+  text-align: start;
+}
+.control:focus-visible, :host([state="focus"]) .control { outline: none; }
+.control:focus-visible .face, :host([state="focus"]) .face {
+  outline: 2px solid var(--_ring);
+  outline-offset: -2px;
+}
+:host([state="pressed"]) .layer::after { width: var(--_target); }
+.face {
+  position: relative;
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: var(--_gap);
+  box-sizing: border-box;
+  min-width: 0;
+  padding: var(--_padding) var(--_side);
+  border-radius: var(--_radius);
+  background-color: var(--_fill);
+  color: var(--_ink);
+  font-family: var(--blazer-type-family-sans);
+}
+:host(:not([hidden]):nth-child(n+2 of blazer-list-row:not([hidden]))) .face { box-shadow: inset 0 1px 0 var(--_line); }
+:host([unread]) .face::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: calc((var(--_side) - var(--_dot)) / 2);
+  width: var(--_dot);
+  height: var(--_dot);
+  border-radius: 50%;
+  background-color: var(--_dot-fill);
+  transform: translateY(-50%);
+}
+.words {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+.label {
+  display: block;
+  font-size: var(--_size);
+  font-weight: var(--_weight);
+  line-height: var(--_line-height);
+}
+/* A title of more lines than one wraps at its words, and its last line ends in an ellipsis (crux#215). Of one, it is cut
+   as it always was, inside a word where it must be: the words around it are the container its lines are asked of. */
+@container style(not (--_lines: 1)) {
+  .label {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: var(--_lines);
+    overflow-wrap: break-word;
+    white-space: normal;
+  }
+}
+::slotted([slot="overline"]) {
+  display: block;
+  margin-bottom: var(--_over-air);
+  overflow: hidden;
+  color: var(--_over-ink);
+  font-size: var(--_over-size);
+  font-weight: var(--_over-weight);
+  line-height: var(--_over-line);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+::slotted([slot="description"]) {
+  display: block;
+  margin-top: var(--_air);
+  overflow: hidden;
+  color: var(--_note-ink);
+  font-size: var(--_note-size);
+  font-weight: var(--blazer-type-weight-regular);
+  line-height: var(--_note-line);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+::slotted([slot="end"]) {
+  position: relative;
+  flex: none;
+}

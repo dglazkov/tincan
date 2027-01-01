@@ -20,6 +20,8 @@ inputs = [
   "Cargo.lock",
   "products.json",
   "usage.json",
+  "design/values.css",
+  "web/**",
   "src/**",
   "crux/**",
   "!crux/chrome/**",
@@ -52,7 +54,14 @@ dest = "/releases"
 
 [crux]
 commit = "7db96168d98b69e47a2e40d3ac3fc9280e1e813f"
-parts = ["google", "store", "server", "auth", "telemetry", "product", "widget", "probe", "chrome", "load", "usage", "releases", "store-web"]
+parts = ["google", "store", "server", "auth", "telemetry", "product", "widget", "probe", "chrome", "load", "usage", "releases", "store-web", "blazer"]
+
+[[test]]
+name = "blazer"
+run = "blazer check"
+covers = ["design/**", "web/**", "src/**", "crux/blazer/**"]
+tools = ["blazer version"]
+limit = "2m"
 
 [[test]]
 name = "rules"
@@ -71,14 +80,14 @@ limit = "2m"
 [[test]]
 name = "cargo"
 run = "cargo test"
-covers = ["Cargo.toml", "Cargo.lock", "src/**", "tests/*.rs", "products.json", "usage.json", "releases/**", "firestore.rules", "storage.rules"]
+covers = ["Cargo.toml", "Cargo.lock", "src/**", "design/**", "web/**", "tests/*.rs", "products.json", "usage.json", "releases/**", "firestore.rules", "storage.rules"]
 tools = ["cargo --version"]
 limit = "10m"
 
 [[test]]
 name = "page"
 run = "sh crux/chrome/ready.sh && crux/chrome/node_modules/.bin/tsx tests/run.mjs page"
-covers = ["Cargo.toml", "Cargo.lock", "src/**", "products.json", "usage.json", "releases/**", "firestore.rules", "storage.rules", "tests/page/**", "tests/run.mjs", "crux/chrome/**", "crux/store-web/rules-test.mjs"]
+covers = ["Cargo.toml", "Cargo.lock", "src/**", "design/**", "web/**", "products.json", "usage.json", "releases/**", "firestore.rules", "storage.rules", "tests/page/**", "tests/run.mjs", "crux/chrome/**", "crux/store-web/rules-test.mjs"]
 tools = ["cargo --version", "node --version"]
 limit = "10m"
 

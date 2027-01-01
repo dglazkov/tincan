@@ -1,0 +1,87 @@
+:host {
+  --_radius: var(--blazer-button-radius, var(--blazer-radius-chip));
+  --_height: var(--blazer-button-height, 32px);
+  --_target: var(--blazer-button-target, 48px);
+  --_padding: var(--blazer-button-padding, 13px);
+  --_gap: var(--blazer-button-gap, 6px);
+  --_icon: var(--blazer-button-icon, 14px);
+  --_size: var(--blazer-button-font-size, var(--blazer-type-size-label));
+  --_line-height: var(--blazer-button-line-height, var(--blazer-type-line-label));
+  --_ring: var(--blazer-button-ring, var(--blazer-color-accent));
+  --_weight: var(--blazer-button-weight, var(--blazer-type-weight-regular));
+  --_ink: var(--blazer-button-ink, var(--blazer-color-ink));
+  --_fill: var(--blazer-button-fill, var(--blazer-color-surface));
+  --_line: var(--blazer-button-line, var(--blazer-color-line-strong));
+  --_hover-line: var(--blazer-button-hover-line, var(--blazer-color-ink-3));
+  display: inline-flex;
+  align-items: flex-start;
+  max-width: 100%;
+  vertical-align: middle;
+}
+:host([kind="primary"]) {
+  --_weight: var(--blazer-button-strong-weight, var(--blazer-type-weight-strong));
+  --_ink: var(--blazer-button-primary-ink, var(--blazer-color-on-accent));
+  --_fill: var(--blazer-button-primary-fill, var(--blazer-color-accent-fill));
+  --_line: var(--_fill);
+  --_hover-line: var(--_fill);
+}
+:host([kind="subtle"]) {
+  --_ink: var(--blazer-button-subtle-ink, var(--blazer-color-ink-2));
+  --_fill: transparent;
+  --_line: transparent;
+  --_hover-line: var(--blazer-button-subtle-hover-line, var(--blazer-color-line-strong));
+}
+:host([kind="danger"]) {
+  --_weight: var(--blazer-button-strong-weight, var(--blazer-type-weight-strong));
+  --_ink: var(--blazer-button-danger-ink, var(--blazer-color-on-bad));
+  --_fill: var(--blazer-button-danger-fill, var(--blazer-color-bad-ink));
+  --_line: var(--_fill);
+  --_hover-line: var(--_fill);
+}
+.control { width: 100%; }
+.face {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--_gap);
+  box-sizing: border-box;
+  width: 100%;
+  align-self: stretch;
+  min-width: 0;
+  padding: 0 var(--_padding);
+  border-radius: var(--_radius);
+  background-color: var(--_fill);
+  box-shadow: inset 0 0 0 1px var(--_line);
+  color: var(--_ink);
+  font-family: var(--blazer-type-family-sans);
+  font-size: var(--_size);
+  font-weight: var(--_weight);
+  line-height: var(--_line-height);
+}
+/* A label of words alone, with none of the page's own elements in it, takes a second line where one does not fit, and the
+   button grows by it (crux#823). It asks for the width of one line, so that a row gives it that before it wraps, and it is
+   as far from the button's edges with two lines as with one. What a page builds in a button, as a playing card, is drawn
+   as high as the button says. */
+.control:has(.label[data-words]) {
+  height: auto;
+  min-height: var(--_height);
+}
+.label[data-words] {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  width: max-content;
+  margin-block: calc((var(--_height) - 1lh) / 2);
+  overflow-wrap: anywhere;
+  text-align: center;
+  white-space: normal;
+}
+@media (hover: hover) {
+  :host(:not([pending])) .control:hover .face { box-shadow: inset 0 0 0 1px var(--_hover-line); }
+}
+:host([state="hover"]) .face { box-shadow: inset 0 0 0 1px var(--_hover-line); }
+.control:active .face, :host([state="pressed"]) .face { transform: scale(var(--blazer-motion-press-button)); }
+@media (prefers-reduced-motion: reduce) {
+  .control:active .face, :host([state="pressed"]) .face { transform: none; }
+}

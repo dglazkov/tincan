@@ -1,0 +1,45 @@
+:host {
+  /* A chip's corners, to its height of 56 from a chip's of 32: the same 16 on this would be another shape. */
+  --_radius: var(--blazer-floating-action-radius, calc(var(--blazer-radius-chip) * 1.75));
+  --_height: var(--blazer-floating-action-height, 56px);
+  --_target: var(--blazer-floating-action-target, 48px);
+  --_padding: var(--blazer-floating-action-padding, 20px);
+  --_gap: var(--blazer-floating-action-gap, 10px);
+  --_icon: var(--blazer-floating-action-icon, 20px);
+  --_shadow: var(--blazer-floating-action-shadow, var(--blazer-shadow-float));
+  --_ring: var(--blazer-floating-action-ring, var(--blazer-color-accent));
+  --_ink: var(--blazer-floating-action-ink, var(--blazer-color-on-accent));
+  --_fill: var(--blazer-floating-action-fill, var(--blazer-color-accent-fill));
+  position: fixed;
+  inset-block-end: max(var(--blazer-space-4), env(safe-area-inset-bottom));
+  inset-inline-end: max(var(--blazer-space-4), env(safe-area-inset-right));
+  z-index: 1;
+  display: inline-flex;
+  max-width: calc(100vw - 2 * var(--blazer-space-4));
+}
+.control { width: 100%; }
+.face {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--_gap);
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  padding: 0 var(--_padding);
+  border-radius: var(--_radius);
+  background-color: var(--_fill);
+  color: var(--_ink);
+  font-family: var(--blazer-type-family-sans);
+  font-size: var(--blazer-floating-action-font-size, var(--blazer-type-size-body));
+  font-weight: var(--blazer-floating-action-weight, var(--blazer-type-weight-strong));
+  line-height: var(--blazer-floating-action-line-height, var(--blazer-type-line-body));
+}
+/* What cannot be pressed stands on nothing. */
+:host([disabled]) { --_shadow: none; }
+.control:active .face, :host([state="pressed"]) .face { transform: scale(var(--blazer-motion-press-button)); }
+@media (prefers-reduced-motion: reduce) {
+  .control:active .face, :host([state="pressed"]) .face { transform: none; }
+}

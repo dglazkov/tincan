@@ -1,0 +1,175 @@
+:host {
+  --_size: var(--blazer-knob-size, 40px);
+  --_target: var(--blazer-knob-target, 48px);
+  --_gap: var(--blazer-knob-gap, var(--blazer-space-1));
+  --_track: var(--blazer-knob-track, var(--blazer-color-line-strong));
+  --_fill: var(--blazer-knob-fill, var(--blazer-color-accent-fill));
+  --_cap: var(--blazer-knob-cap, var(--blazer-color-surface));
+  --_pointer: var(--blazer-knob-pointer, var(--blazer-color-ink));
+  --_ring: var(--blazer-knob-ring, var(--blazer-color-accent));
+  --_label-size: var(--blazer-knob-label-size, var(--blazer-type-size-caption));
+  --_label-line: var(--blazer-knob-label-line, var(--blazer-type-line-caption));
+  --_label-weight: var(--blazer-knob-label-weight, var(--blazer-type-weight-strong));
+  --_label-ink: var(--blazer-knob-label-ink, var(--blazer-color-ink));
+  --_value-size: var(--blazer-knob-value-size, var(--blazer-type-size-caption));
+  --_value-line: var(--blazer-knob-value-line, var(--blazer-type-line-caption));
+  --_value-ink: var(--blazer-knob-value-ink, var(--blazer-color-ink-2));
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: top;
+  font-family: var(--blazer-type-family-sans);
+  -webkit-user-select: none;
+  user-select: none;
+}
+:host([size="small"]) { --_size: var(--blazer-knob-size-small, 32px); }
+:host([size="large"]) { --_size: var(--blazer-knob-size-large, 56px); }
+:host([hidden]) { display: none; }
+:host([disabled]), :host(:disabled), :host([state]) { pointer-events: none; }
+:host([disabled]), :host(:disabled) { opacity: var(--blazer-state-disabled); }
+.knob {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--_gap);
+  min-width: var(--_target);
+}
+/* Its reach is 48 across at least, its dial drawn in the middle of it. */
+.dial {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: max(var(--_size), var(--_target));
+  height: max(var(--_size), var(--_target));
+}
+.control {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  opacity: 0;
+  appearance: none;
+  cursor: ns-resize;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.control:disabled { cursor: default; }
+/* The input's own thumb is drawn by nothing, as a press, a key and the wheel are the knob's own: shown, however unseen, it
+   moves by its place as the value changes, and Chrome builds the page's layers again and lays it out at each (crux#487). */
+.control::-webkit-slider-thumb { display: none; }
+.control::-moz-range-thumb { display: none; }
+.face {
+  display: block;
+  width: var(--_size);
+  height: var(--_size);
+  overflow: visible;
+}
+.track, .fill {
+  fill: none;
+  stroke-width: 3;
+  stroke-linecap: round;
+}
+.track { stroke: var(--_track); }
+.fill { stroke: var(--_fill); }
+.cap {
+  fill: var(--_cap);
+  stroke: var(--_track);
+  stroke-width: 1;
+}
+.halo {
+  fill: var(--_pointer);
+  opacity: 0;
+  transition: opacity var(--blazer-motion-duration-state);
+}
+.pointer {
+  stroke: var(--_pointer);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.ring {
+  fill: none;
+  stroke: var(--_ring);
+  stroke-width: 1.5;
+  opacity: 0;
+}
+@media (hover: hover) {
+  .control:hover:enabled ~ .face .halo { opacity: var(--blazer-state-hover); }
+}
+:host([state="hover"]) .halo { opacity: var(--blazer-state-hover); }
+:host([pressed]) .halo, :host([state="pressed"]) .halo { opacity: var(--blazer-state-pressed); }
+.control:focus-visible ~ .face .ring, :host([state="focus"]) .ring { opacity: 1; }
+/* Its words, under its dial as it is drawn, not under its reach. */
+.words {
+  position: relative;
+  align-self: stretch;
+  display: grid;
+  grid-template-areas: "label" "value";
+  justify-items: center;
+  max-width: 100%;
+  margin-top: calc((var(--_size) - max(var(--_size), var(--_target))) / 2);
+}
+.label {
+  max-width: 100%;
+  overflow: hidden;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  grid-area: label;
+  color: var(--_label-ink);
+  font-size: var(--_label-size);
+  font-weight: var(--_label-weight);
+  line-height: var(--_label-line);
+}
+/* Over the reach, where it reaches past the dial, so that a press on the value is its own: on its words alone, a press
+   beside them the reach's. Its box is as wide as the knob, and painted, so that Chrome's paint of it is that box whatever
+   its words, and a number that grows or shrinks as it turns has Chrome build the page's layers again in no frame
+   (crux#487): no clip, as a clip's paint is its words alone. */
+.value {
+  position: relative;
+  z-index: 2;
+  grid-area: value;
+  justify-self: stretch;
+  color: var(--_value-ink);
+  background-image: linear-gradient(transparent, transparent);
+  font-size: var(--_value-size);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--_value-line);
+  text-align: center;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.said {
+  pointer-events: auto;
+  cursor: text;
+}
+/* With readout="swap" and a label, its name alone, and its value in its place while it is pointed at, turned or focused:
+   each in the one place, as wide as the wider, so that nothing moves as they swap. */
+:host([readout="swap"]) [data-labelled] .value { grid-area: label; visibility: hidden; }
+:host([readout="swap"]:hover) [data-labelled] .label,
+:host([readout="swap"]:focus-within) [data-labelled] .label,
+:host([readout="swap"][pressed]) [data-labelled] .label,
+:host([readout="swap"][typing]) [data-labelled] .label,
+:host([readout="swap"][state]) [data-labelled] .label { visibility: hidden; }
+:host([readout="swap"]:hover:not([typing])) [data-labelled] .value,
+:host([readout="swap"]:focus-within:not([typing])) [data-labelled] .value,
+:host([readout="swap"][pressed]) [data-labelled] .value,
+:host([readout="swap"][state]:not([state="typing"])) [data-labelled] .value { visibility: visible; }
+/* The box a value is typed in (crux#485), where its value stands, wider than the value and in the middle, sizing nothing. */
+.typed {
+  position: absolute;
+  z-index: 3;
+  bottom: 0;
+  left: 50%;
+  width: max(100%, 8ch);
+  transform: translateX(-50%);
+  text-align: center;
+}
+:host([typing]) .value, :host([state="typing"]) .value { visibility: hidden; }
+@media (prefers-reduced-motion: reduce) {
+  .halo { transition: none; }
+}

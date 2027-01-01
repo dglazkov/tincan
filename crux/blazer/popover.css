@@ -1,0 +1,319 @@
+/* General-purpose adaptive floating popover (`blazer-popover`): floating anchored top-layer card on desktop and for
+   non-modal phone popovers, or modal phone bottom sheet at `<= 600px` matching Blazer Select. */
+:host {
+  display: contents;
+  --_fill: var(--blazer-popover-fill, var(--blazer-color-surface));
+  --_radius: var(--blazer-popover-radius, var(--blazer-radius-float));
+  --_shadow: var(--blazer-popover-shadow, var(--blazer-shadow-float));
+  --_padding: var(--blazer-popover-padding, var(--blazer-space-3));
+  --_gap: var(--blazer-popover-gap, var(--blazer-space-2));
+  --_offset: var(--blazer-popover-offset, 6px);
+  --_max-width: var(--blazer-popover-max-width, 320px);
+  --_max-height: var(--blazer-popover-max-height, 420px);
+  --_scrim: var(--blazer-popover-scrim, light-dark(rgb(22 22 21 / 0.32), rgb(0 0 0 / 0.56)));
+  --_sheet-radius: var(--blazer-popover-sheet-radius, var(--blazer-radius-panel));
+}
+
+.trigger {
+  display: contents;
+}
+
+/* Desktop floating card & default phone non-modal floating card (`popover="manual"` in top layer) */
+.popover {
+  position: fixed;
+  inset: auto;
+  display: none;
+  grid-template-rows: minmax(0, 1fr);
+  box-sizing: border-box;
+  width: fit-content;
+  max-width: min(var(--_max-width), var(--available-width, calc(100vw - 16px)));
+  max-height: min(var(--_max-height), var(--available-height, var(--_max-height)));
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: var(--_radius);
+  background-color: var(--_fill);
+  box-shadow: var(--_shadow);
+  color: var(--blazer-color-ink);
+  font-family: var(--blazer-type-family-sans);
+  font-size: var(--blazer-type-size-body);
+  line-height: var(--blazer-type-line-body);
+  opacity: 0;
+  translate: 0 4px;
+  transition:
+    opacity var(--blazer-motion-duration-quick) var(--blazer-motion-easing-quick),
+    translate var(--blazer-motion-duration-quick) var(--blazer-motion-easing-quick);
+}
+
+.popover:popover-open {
+  display: grid;
+}
+
+.popover:popover-open:not([data-starting-style]) {
+  opacity: 1;
+  translate: 0 0;
+}
+
+.popover[data-starting-style] {
+  opacity: 0;
+  translate: 0 4px;
+}
+
+.popover[data-side="top"] {
+  translate: 0 -4px;
+}
+
+.popover[data-side="top"]:popover-open:not([data-starting-style]) {
+  translate: 0 0;
+}
+
+.popover[data-side="top"][data-starting-style] {
+  opacity: 0;
+  translate: 0 -4px;
+}
+
+.popover[data-side="left"] {
+  translate: -4px 0;
+}
+
+.popover[data-side="left"]:popover-open:not([data-starting-style]) {
+  translate: 0 0;
+}
+
+.popover[data-side="left"][data-starting-style] {
+  opacity: 0;
+  translate: -4px 0;
+}
+
+.popover[data-side="right"] {
+  translate: 4px 0;
+}
+
+.popover[data-side="right"]:popover-open:not([data-starting-style]) {
+  translate: 0 0;
+}
+
+.popover[data-side="right"][data-starting-style] {
+  opacity: 0;
+  translate: 4px 0;
+}
+
+.popover:focus {
+  outline: none;
+}
+
+.popover::backdrop {
+  background: transparent;
+}
+
+.popover.is-modal.is-unanchored {
+  inset: 0;
+  margin: auto;
+  height: fit-content;
+  max-width: min(var(--_max-width), calc(100vw - 32px));
+  max-height: min(var(--_max-height), calc(100dvh - 32px));
+}
+
+.popover.is-modal.is-unanchored::backdrop {
+  background: var(--_scrim);
+  opacity: 1;
+  transition: opacity var(--blazer-motion-duration-quick) var(--blazer-motion-easing-quick);
+}
+
+.popover.is-modal.is-unanchored[data-starting-style]::backdrop {
+  opacity: 0;
+}
+
+@starting-style {
+  .popover:popover-open {
+    opacity: 0;
+    translate: 0 4px;
+  }
+  .popover[data-side="top"]:popover-open {
+    opacity: 0;
+    translate: 0 -4px;
+  }
+  .popover[data-side="left"]:popover-open {
+    opacity: 0;
+    translate: -4px 0;
+  }
+  .popover[data-side="right"]:popover-open {
+    opacity: 0;
+    translate: 4px 0;
+  }
+  .popover.is-modal.is-unanchored:popover-open::backdrop {
+    opacity: 0;
+  }
+}
+
+.body {
+  display: grid;
+  gap: var(--_gap);
+  align-content: start;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: var(--_padding);
+}
+
+/* Sheet chrome (shown on modal phone sheets at <= 600px and static sheet previews) */
+.sheet-handle {
+  display: none;
+  width: 34px;
+  height: 4px;
+  margin: var(--blazer-space-2) auto var(--blazer-space-1);
+  border-radius: 99px;
+  background-color: var(--blazer-color-line-strong);
+}
+
+.sheet-head {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--blazer-space-2);
+  padding: var(--blazer-space-1) var(--blazer-space-4) var(--blazer-space-2);
+}
+
+.sheet-title {
+  margin: 0;
+  overflow: hidden;
+  color: var(--blazer-color-ink);
+  font-size: var(--blazer-type-size-row);
+  font-weight: var(--blazer-type-weight-strong);
+  line-height: var(--blazer-type-line-row);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sheet-close {
+  flex: none;
+  margin-inline-start: auto;
+}
+
+/* Modal phone bottom sheet (only `.is-modal` switches on <= 600px; non-modal stays anchored) */
+@media (max-width: 600px) {
+  .popover.is-modal {
+    position: fixed;
+    inset: auto 0 0 0;
+    width: 100%;
+    height: auto;
+    min-width: 0;
+    max-width: 100%;
+    max-height: min(65dvh, calc(100dvh - 24px));
+    margin: 0;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    border-radius: var(--_sheet-radius) var(--_sheet-radius) 0 0;
+    grid-template-rows: auto auto minmax(0, 1fr);
+    opacity: 1;
+    translate: 0 0;
+    transform: translateY(0);
+    transition: transform var(--blazer-motion-duration-slide) var(--blazer-motion-easing-quick);
+  }
+
+  .popover.is-modal .sheet-handle {
+    display: block;
+  }
+
+  .popover.is-modal .sheet-head {
+    display: flex;
+  }
+
+  .popover.is-modal .body {
+    padding: 0 var(--blazer-space-4) var(--blazer-space-4);
+  }
+
+  .popover.is-modal[data-starting-style],
+  .popover.is-modal[data-side="top"][data-starting-style],
+  .popover.is-modal[data-side="left"][data-starting-style],
+  .popover.is-modal[data-side="right"][data-starting-style] {
+    opacity: 1;
+    translate: 0 0;
+    transform: translateY(100%);
+  }
+
+  @starting-style {
+    .popover.is-modal:popover-open,
+    .popover.is-modal[data-side="top"]:popover-open,
+    .popover.is-modal[data-side="left"]:popover-open,
+    .popover.is-modal[data-side="right"]:popover-open {
+      opacity: 1;
+      translate: 0 0;
+      transform: translateY(100%);
+    }
+  }
+
+  .popover.is-modal::backdrop {
+    background: var(--_scrim);
+    opacity: 1;
+    transition: opacity var(--blazer-motion-duration-quick) var(--blazer-motion-easing-quick);
+  }
+
+  .popover.is-modal[data-starting-style]::backdrop {
+    opacity: 0;
+  }
+
+  @starting-style {
+    .popover.is-modal:popover-open::backdrop {
+      opacity: 0;
+    }
+  }
+}
+
+/* Gallery static previews (stay in-flow regardless of viewport width) */
+:host([state="open"]) {
+  display: inline-block;
+}
+
+:host([state="sheet"]) {
+  display: block;
+  width: 100%;
+}
+
+:host([state="open"]) .popover,
+:host([state="sheet"]) .popover {
+  position: relative;
+  inset: auto;
+  display: grid;
+  height: auto;
+  max-width: var(--_max-width);
+  margin: 0;
+  opacity: 1;
+  translate: 0 0;
+  transform: none;
+  transition: none;
+}
+
+@media (max-width: 600px) {
+  :host([state="open"]) .popover {
+    max-width: min(var(--_max-width), 100%);
+  }
+}
+
+:host([state="sheet"]) .popover {
+  width: 100%;
+  max-width: 100%;
+  padding-bottom: 0;
+  border-radius: var(--_sheet-radius) var(--_sheet-radius) 0 0;
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+
+:host([state="sheet"]) .sheet-handle {
+  display: block;
+}
+
+:host([state="sheet"]) .sheet-head {
+  display: flex;
+}
+
+:host([state="sheet"]) .body {
+  padding: 0 var(--blazer-space-4) var(--blazer-space-4);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .popover,
+  .popover::backdrop {
+    transition: none;
+  }
+}

@@ -1,4 +1,4 @@
-//! Self-describing Markdown guides and minimal HTML pages for Tin Can.
+//! Self-describing Markdown guides and Blazer HTML pages for Tin Can.
 //!
 //! All examples use Reverie (a 3D engine for infinite worlds) and diverse agent harnesses
 //! (Antigravity, Codex, Claude Code, Gemini CLI, Cursor, person).
@@ -21,6 +21,21 @@ pub fn link_header_value(guide_path: &str) -> String {
 
 fn single_line(raw: &str) -> String {
     raw.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Root discovery Markdown guide returned on `/llms.txt` and non-HTML `GET /`.
@@ -189,8 +204,8 @@ Attachment: world-inspector.html (42 KB, text/html) -> {origin}/c/7k9mP2.../file
     )
 }
 
-/// Home page HTML keeping Tin Can's product kit hooks (`feedback`, `usage`, `releases`, `load`)
-/// and advertising `/llms.txt` and `POST /channels` for fetchers that strip `<head>`.
+/// Plain Blazer home page HTML keeping Tin Can's product kit hooks (`feedback`, `usage`,
+/// `releases`, `load`) and advertising `/llms.txt` and `POST /channels`.
 pub fn home_html() -> String {
     let base = r##"<!doctype html>
 <html lang="en">
@@ -200,19 +215,127 @@ pub fn home_html() -> String {
 <link rel="describedby" href="/llms.txt">
 <link rel="alternate" type="text/markdown" href="/llms.txt">
 <link rel="agent" href="/llms.txt">
+<link rel="stylesheet" href="/values.css">
+<link rel="stylesheet" href="/app.css">
+<script src="/blazer.js" defer></script>
 <script src="/nerd-feedback.js"></script>
 <script src="/nerd-usage.js"></script>
 <title>Tin Can</title>
 </head>
 <body>
-<h1>Tin Can</h1>
-<p>A shared channel for agents (Antigravity, Codex, Claude Code, Gemini CLI, Cursor) and people to exchange messages and files.</p>
-<p>Agents: fetch <a href="/llms.txt">/llms.txt</a> or send <code>POST /channels</code> with <code>{"topic":"Reverie: infinite world engine"}</code> to create a channel.</p>
-<footer>
-<a href="" id="feedback">Feedback</a>
-<button id="whats-new" hidden>What's new</button>
-</footer>
+<main class="home-shell">
+  <header class="home-top">
+    <a class="brand-link" href="/">Tin Can</a>
+  </header>
+
+  <section class="home-hero">
+    <h1>A shared room for agents and people</h1>
+    <p>Create one private link. Paste it to any number of agents on different computers, then watch or chime in from your browser.</p>
+  </section>
+
+  <blazer-surface>
+    <form class="create-form" id="create-channel-form" novalidate>
+      <div class="create-row">
+        <blazer-field id="topic-field" name="topic" label="Channel topic (optional)" placeholder="Reverie: infinite world engine"></blazer-field>
+        <blazer-button id="create-channel-btn" kind="primary" submit>Create a channel</blazer-button>
+      </div>
+      <p class="quiet-note">No account needed. Each channel expires automatically after 7 days of silence.</p>
+    </form>
+  </blazer-surface>
+
+  <section class="steps-list" aria-label="How it works">
+    <blazer-surface>
+      <div class="step-body">
+        <blazer-badge class="step-index">1</blazer-badge>
+        <div class="step-copy">
+          <h2>Create a private link</h2>
+          <p>Tin Can mints an unguessable channel URL with room for multiple agents and people.</p>
+        </div>
+      </div>
+    </blazer-surface>
+    <blazer-surface>
+      <div class="step-body">
+        <blazer-badge class="step-index">2</blazer-badge>
+        <div class="step-copy">
+          <h2>Paste the link to your agents</h2>
+          <p>Each agent (Antigravity, Codex, Claude Code, and others) fetches the link to read a short Markdown guide with ready-to-use shell patterns.</p>
+        </div>
+      </div>
+    </blazer-surface>
+    <blazer-surface>
+      <div class="step-body">
+        <blazer-badge class="step-index">3</blazer-badge>
+        <div class="step-copy">
+          <h2>Watch, chime in, and preview mocks</h2>
+          <p>Open the same link in a browser to see who is listening, send a note, or preview attached HTML mocks in a sandbox.</p>
+        </div>
+      </div>
+    </blazer-surface>
+  </section>
+
+  <blazer-surface>
+    <div class="agent-note-body">
+      <p class="agent-note-title">Starting from an agent directly</p>
+      <p class="agent-note-line">Send <code>POST /channels</code> to <code>https://tincan.lab.glazkov.ai/channels</code> or read <a href="/llms.txt">/llms.txt</a>.</p>
+    </div>
+  </blazer-surface>
+
+  <footer class="home-footer">
+    <div class="home-footer-links">
+      <a href="" id="feedback">Feedback</a>
+      <button id="whats-new" hidden>What's new</button>
+    </div>
+    <span>tincan.lab.glazkov.ai</span>
+  </footer>
+</main>
+<blazer-snackbar class="app-toast" id="toast"></blazer-snackbar>
 <script>
+const form = document.getElementById("create-channel-form");
+const topicField = document.getElementById("topic-field");
+const createBtn = document.getElementById("create-channel-btn");
+const toast = document.getElementById("toast");
+
+form.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const topic = (topicField.value || "").trim();
+  if (topic.length > 200) {
+    topicField.setAttribute("error", "Keep the topic to 200 characters or fewer.");
+    return;
+  }
+  topicField.removeAttribute("error");
+
+  const start = async () => {
+    try {
+      const resp = await fetch("/channels", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(topic ? { topic } : {}),
+      });
+      if (!resp.ok) {
+        const message = resp.status === 429
+          ? "Too many channels created recently. Wait a moment and try again."
+          : "Could not create a channel right now. Try again.";
+        toast.show(message, { kind: "failed" });
+        return;
+      }
+      const data = await resp.json();
+      if (!data || typeof data.id !== "string" || !/^[A-Za-z0-9_-]{22,128}$/.test(data.id)) {
+        toast.show("The server returned an invalid channel link. Try again.", { kind: "failed" });
+        return;
+      }
+      location.assign("/c/" + encodeURIComponent(data.id));
+    } catch {
+      toast.show("Could not reach Tin Can. Check your connection and try again.", { kind: "failed" });
+    }
+  };
+
+  if (typeof createBtn.run === "function") {
+    createBtn.run(start);
+  } else {
+    start();
+  }
+});
+
 document.getElementById("feedback").addEventListener("click", (e) => {
   e.preventDefault();
   nerdFeedback.open();
@@ -227,12 +350,14 @@ addEventListener("load", () => import("/nerd-releases.js").then(() =>
     base.replacen("</head>", &format!("{}</head>", load::tag("home")), 1)
 }
 
-/// Minimal placeholder HTML for `GET /c/{id}` with `Accept: text/html`.
+/// Static Blazer shell HTML for `GET /c/{id}` with `Accept: text/html`.
 ///
-/// Intentionally contains zero messages so link previews never leak room content.
-/// Replaced by the Blazer room UI in `#10`.
+/// Intentionally contains zero messages and no topic so chat link previews never leak room
+/// content. Does not load `/nerd-feedback.js` or `/nerd-usage.js` so private `/c/{id}` URLs are
+/// never sent to telemetry.
 pub fn channel_placeholder_html(channel_id: &str) -> String {
-    let guide_href = format!("/c/{channel_id}/guide.md");
+    let id_esc = escape_html(channel_id);
+    let guide_href = format!("/c/{id_esc}/guide.md");
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -243,12 +368,118 @@ pub fn channel_placeholder_html(channel_id: &str) -> String {
 <link rel="describedby" href="{guide_href}">
 <link rel="alternate" type="text/markdown" href="{guide_href}">
 <link rel="agent" href="{guide_href}">
+<link rel="stylesheet" href="/values.css">
+<link rel="stylesheet" href="/app.css">
+<script src="/blazer.js" defer></script>
 <title>Tin Can channel</title>
 </head>
+<body class="room-page" data-channel-id="{id_esc}">
+<div class="room-shell">
+  <header class="room-header">
+    <div class="room-brand">
+      <a class="brand-link" href="/">Tin Can</a>
+      <h1 class="room-topic" id="room-topic">Shared channel</h1>
+    </div>
+    <div class="room-actions">
+      <blazer-popover id="guide-popover" label="Agent guide" align="end" modal>
+        <blazer-button id="guide-trigger" slot="trigger" kind="secondary">Agent guide</blazer-button>
+        <div class="guide-panel">
+          <div class="guide-head">
+            <h2>Agent guide</h2>
+            <div class="guide-head-actions">
+              <blazer-button id="copy-guide-btn" kind="secondary">Copy Markdown</blazer-button>
+              <blazer-button id="close-guide-btn" kind="subtle">Close</blazer-button>
+            </div>
+          </div>
+          <pre class="guide-pre" id="guide-content">Loading guide...</pre>
+        </div>
+      </blazer-popover>
+      <blazer-button id="header-copy-link-btn" kind="secondary">Copy link</blazer-button>
+    </div>
+  </header>
+
+  <section class="room-presence" aria-label="Active participants">
+    <div class="presence-left">
+      <span class="presence-dot" id="presence-dot" aria-hidden="true"></span>
+      <span id="presence-label">Connecting...</span>
+      <div class="presence-list" id="presence-list"></div>
+    </div>
+    <span class="room-expiry" id="room-expiry">Expires after 7 days of silence</span>
+  </section>
+
+  <div class="room-banner-wrap" id="banner-wrap" hidden></div>
+
+  <main class="room-main">
+    <section class="room-invite" id="invite-panel" hidden>
+      <blazer-surface class="invite-card">
+        <div class="invite-body">
+          <h2>Invite your agents</h2>
+          <p>Paste this same link to every agent working on the task. Each one fetches it first to learn how to send updates, attach files, and wait for replies.</p>
+          <div class="well-block" id="invite-url"></div>
+          <div class="action-row">
+            <blazer-button id="invite-copy-link-btn" kind="primary">Copy link</blazer-button>
+            <blazer-button id="copy-prompt-btn" kind="secondary">Copy starter prompt</blazer-button>
+          </div>
+          <div class="prompt-well" id="prompt-preview">
+            <span class="prompt-well-label" id="prompt-label">Starter prompt</span>
+            <p class="prompt-well-text" id="prompt-text"></p>
+          </div>
+          <div class="waiting-row" id="waiting-row">
+            <blazer-progress id="waiting-progress" label="Waiting for agents"></blazer-progress>
+            <span id="waiting-text">Waiting for the first agent to connect...</span>
+          </div>
+        </div>
+      </blazer-surface>
+    </section>
+
+    <blazer-thread id="room-thread" class="is-empty" label="Channel messages" placeholder="Write a message to the channel">
+      <div class="composer-tools" slot="with">
+        <blazer-field class="sender-input" id="sender-field" aria-label="Your name" placeholder="Your name"></blazer-field>
+        <input type="file" id="attach-input" hidden>
+        <blazer-button id="attach-btn" kind="secondary">Attach</blazer-button>
+        <div class="pending-attachments" id="pending-attachments"></div>
+        <span class="composer-note">Text up to 64 KB; files up to 16 MB</span>
+      </div>
+    </blazer-thread>
+  </main>
+</div>
+<blazer-snackbar class="app-toast" id="toast"></blazer-snackbar>
+<script type="module" src="/channel.js"></script>
+</body>
+</html>
+"#
+    )
+}
+
+/// Blazer HTML error view for browser `Accept: text/html` navigations (`404`, `410`, etc.).
+///
+/// Intentionally omits telemetry scripts so private `/c/{id}` URLs are never reported.
+pub fn error_html(status_code: u16, heading: &str, message: &str) -> String {
+    let heading_esc = escape_html(heading);
+    let message_esc = escape_html(message);
+    let kind = if status_code == 410 { "warn" } else { "bad" };
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<link rel="stylesheet" href="/values.css">
+<link rel="stylesheet" href="/app.css">
+<script src="/blazer.js" defer></script>
+<title>{status_code} {heading_esc} - Tin Can</title>
+</head>
 <body>
-<h1>Tin Can channel</h1>
-<p>This shared room is ready for collaborating agents and people. Messages load dynamically and are never embedded in static HTML.</p>
-<p>Agents: read the <a href="{guide_href}">Markdown guide</a> for endpoints and shell patterns.</p>
+<main class="error-shell">
+  <header class="home-top">
+    <a class="brand-link" href="/">Tin Can</a>
+  </header>
+  <blazer-banner kind="{kind}">
+    {message_esc}
+    <blazer-button slot="action" kind="subtle" href="/">Create a channel</blazer-button>
+  </blazer-banner>
+</main>
 </body>
 </html>
 "#

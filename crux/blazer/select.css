@@ -1,0 +1,91 @@
+/* Adaptive select (crux#296, crux#447): a field trigger reading `--blazer-field-*` parameters with a chevron mark,
+   optional count, and shared popover/bottom-sheet styles from select-popup.css. */
+:host {
+  --_mark-reach: 34px;
+  --_shadow: var(--blazer-select-shadow, var(--blazer-shadow-float));
+}
+
+.control {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--blazer-space-2);
+  padding-inline-end: var(--_mark-reach);
+  text-align: start;
+  cursor: pointer;
+}
+:host([disabled]) .control,
+:host(:disabled) .control,
+:host([readonly]) .control,
+:host([state]) .control {
+  cursor: default;
+}
+:host([open]) .control {
+  outline: 2px solid var(--_ring);
+  outline-offset: 2px;
+}
+
+.value {
+  display: flex;
+  align-items: center;
+  gap: var(--blazer-space-2);
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+.value-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.value-text.is-placeholder {
+  color: var(--_placeholder);
+}
+.trigger-count {
+  flex: none;
+  color: var(--blazer-color-ink-3);
+  font-size: var(--blazer-type-size-badge);
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.trigger-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--blazer-color-ink-2);
+}
+.trigger-icon svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+}
+
+.mark {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  display: grid;
+  place-items: center;
+  width: var(--_mark-reach);
+  color: var(--_placeholder);
+  pointer-events: none;
+}
+.mark svg {
+  width: 16px;
+  height: 16px;
+  transition: transform var(--blazer-motion-duration-quick) var(--blazer-motion-easing-quick);
+}
+:host([open]) .mark svg {
+  transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mark svg {
+    transition: none;
+  }
+}

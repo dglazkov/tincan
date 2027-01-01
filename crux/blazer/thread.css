@@ -1,0 +1,133 @@
+:host {
+  --_padding: var(--blazer-thread-padding, var(--blazer-space-4));
+  --_air: var(--blazer-thread-air, var(--blazer-space-3));
+  --_gap: var(--blazer-thread-gap, var(--blazer-space-4));
+  --_inset: var(--blazer-thread-inset, var(--blazer-space-2));
+  --_line: var(--blazer-thread-line, var(--blazer-color-line));
+  --_ring: var(--blazer-thread-ring, var(--blazer-color-accent));
+  --_size: var(--blazer-thread-font-size, var(--blazer-type-size-body));
+  --_line-height: var(--blazer-thread-line-height, var(--blazer-type-line-body));
+  --_weight: var(--blazer-thread-weight, var(--blazer-type-weight-strong));
+  --_ink: var(--blazer-thread-ink, var(--blazer-color-ink));
+  --_note-size: var(--blazer-thread-note-size, var(--blazer-type-size-caption));
+  --_note-line: var(--blazer-thread-note-line, var(--blazer-type-line-caption));
+  --_note-ink: var(--blazer-thread-note-ink, var(--blazer-color-ink-2));
+  --_lines: var(--blazer-thread-lines, 8);
+  /* Held to a height, by the page's height or max-height on it, its feed scrolls and its head and composer stay. */
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 0;
+  font-family: var(--blazer-type-family-sans);
+}
+:host([hidden]) { display: none; }
+.thread {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.head, .composer {
+  flex: none;
+  box-sizing: border-box;
+  padding: var(--_air) var(--_padding);
+}
+.head {
+  display: none;
+  align-items: center;
+  gap: var(--_inset);
+  border-bottom: 1px solid var(--_line);
+}
+.head[data-held] { display: flex; }
+.named {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: var(--_inset);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.label {
+  color: var(--_ink);
+  font-size: var(--_size);
+  font-weight: var(--_weight);
+  line-height: var(--_line-height);
+}
+.who, .empty, .note, .with {
+  color: var(--_note-ink);
+  font-size: var(--_note-size);
+  line-height: var(--_note-line);
+}
+.status { flex: none; }
+.room {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+.feed {
+  flex: 1 1 auto;
+  box-sizing: border-box;
+  min-height: 0;
+  padding: var(--_gap) var(--_padding);
+  overflow: hidden auto;
+  outline-color: var(--_ring);
+  outline-offset: -2px;
+}
+.log {
+  display: flex;
+  flex-direction: column;
+  gap: var(--_gap);
+  min-width: 0;
+}
+.empty, .note {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+:host([empty]) .empty { text-align: center; }
+/* By its own parameter, as a message's `--_gap` is the one this element has. */
+:host([working]) .log[data-held] + .doing { margin-top: var(--blazer-thread-gap, var(--blazer-space-4)); }
+.fresh {
+  --blazer-button-target: 32px;
+  position: absolute;
+  bottom: var(--_inset);
+  left: 50%;
+  translate: -50% 0;
+}
+.composer { border-top: 1px solid var(--_line); }
+.with { display: none; }
+.with[data-held] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--_inset);
+  margin-bottom: var(--_inset);
+}
+.row {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--_inset);
+}
+.field {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+/* Its box grows with what is written, and then scrolls. */
+.field::part(field) {
+  max-height: calc(var(--_lines) * var(--blazer-field-line-height, var(--blazer-type-line-body)) + 2 * var(--blazer-field-lines-padding, var(--blazer-space-2)) + 2px);
+  field-sizing: content;
+  resize: none;
+}
+.send {
+  --blazer-button-height: var(--blazer-field-height, 38px);
+  flex: none;
+}
+/* What goes with the words goes as they do: it can't be changed on its way. */
+:host([sending]) .with { opacity: var(--blazer-state-disabled); }
+:host([readonly]) .composer { text-align: center; }
+/* With what went wrong under its box, Send stays beside the box. */
+:host([error]:not([error=""])) .row { align-items: flex-start; }

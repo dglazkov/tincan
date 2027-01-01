@@ -21,6 +21,13 @@ use crate::store::Store;
 use crate::uploads::{Uploads, CHANNEL_BLOB_PREFIX};
 
 const HTML: &str = "text/html; charset=utf-8";
+const CSS: &str = "text/css; charset=utf-8";
+const JS: &str = "text/javascript; charset=utf-8";
+
+const VALUES_CSS: &[u8] = include_bytes!("../design/values.css");
+const APP_CSS: &[u8] = include_bytes!("../web/app.css");
+const BLAZER_JS: &[u8] = include_bytes!("../crux/blazer/blazer.js");
+const CHANNEL_JS: &[u8] = include_bytes!("../web/channel.js");
 
 /// What the project's pages count: `crux/usage/GUIDE.md` says how to add to it. A list that is wrong stops the server as
 /// it starts, saying what is wrong.
@@ -34,20 +41,6 @@ const REPOSITORY: &str = "app";
 
 /// Interval between background sweeps of expired channels, sandbox passes, and idle waiters.
 const BACKGROUND_SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
-
-const NOT_FOUND: &str = r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Not here</title>
-</head>
-<body>
-<h1>Not here</h1>
-<p><a href="/">Home</a></p>
-</body>
-</html>
-"#;
 
 /// Builds the full Tin Can router around `state`, `products`, and static `site` assets.
 pub(crate) fn build_router(
@@ -99,9 +92,21 @@ pub(crate) fn build_parts() -> Result<(Arc<product::Products>, Router, Arc<Site>
     let releases = releases::of(REPOSITORY, PRODUCTS, "releases")
         .public(&["home"])
         .serve()?;
-    let mut files = vec![widget::file(), usage.file()];
+    let mut files = vec![
+        widget::file(),
+        usage.file(),
+        server::File::new("/values.css", CSS, Bytes::from_static(VALUES_CSS)),
+        server::File::new("/app.css", CSS, Bytes::from_static(APP_CSS)),
+        server::File::new("/blazer.js", JS, Bytes::from_static(BLAZER_JS)),
+        server::File::new("/channel.js", JS, Bytes::from_static(CHANNEL_JS)),
+    ];
     files.extend(releases.files);
-    let not_found = server::File::new("", HTML, Bytes::from_static(NOT_FOUND.as_bytes()));
+    let not_found_html = guides::error_html(
+        404,
+        "Page not found",
+        "This page does not exist. Create a channel from Tin Can's home page.",
+    );
+    let not_found = server::File::new("", HTML, Bytes::from(not_found_html));
     let site = Arc::new(Site::new(Table::build(files, not_found)));
     let home_html = Bytes::from(guides::home_html());
     let feedback_router = telemetry::routes_with_check(errors::telemetry_allowed).layer(

@@ -1,0 +1,67 @@
+:host {
+  --_radius: var(--blazer-banner-radius, var(--blazer-radius-well));
+  --_padding-block: var(--blazer-banner-padding-block, var(--blazer-space-3));
+  --_padding-inline: var(--blazer-banner-padding-inline, var(--blazer-space-4));
+  --_gap: var(--blazer-banner-gap, var(--blazer-space-3));
+  --_size: var(--blazer-banner-font-size, var(--blazer-type-size-label));
+  --_line-height: var(--blazer-banner-line-height, var(--blazer-type-line-label));
+  --_icon-size: var(--blazer-banner-icon-size, 18px);
+  --_ink: var(--blazer-banner-warn-ink, var(--blazer-color-warn-deep));
+  --_fill: var(--blazer-banner-warn-fill, var(--blazer-color-warn-wash));
+  display: block;
+  /* What it holds is laid out by its own width, not the window's: a banner in a narrow column puts its actions under its
+     words as one on a phone does. */
+  container-type: inline-size;
+}
+:host([hidden]) { display: none; }
+:host([kind="bad"]) {
+  --_ink: var(--blazer-banner-bad-ink, var(--blazer-color-bad-ink));
+  --_fill: var(--blazer-banner-bad-fill, var(--blazer-color-bad-wash));
+}
+:host([kind="info"]) {
+  --_ink: var(--blazer-banner-info-ink, var(--blazer-color-accent-ink));
+  --_fill: var(--blazer-banner-info-fill, var(--blazer-color-accent-wash));
+}
+.banner {
+  box-sizing: border-box;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: var(--_gap);
+  padding: var(--_padding-block) var(--_padding-inline);
+  border-radius: var(--_radius);
+  background-color: var(--_fill);
+  color: var(--_ink);
+  font-family: var(--blazer-type-family-sans);
+  font-size: var(--_size);
+  line-height: var(--_line-height);
+  transition:
+    background-color var(--blazer-motion-duration-state),
+    color var(--blazer-motion-duration-state);
+}
+.icon {
+  display: block;
+  width: var(--_icon-size);
+  height: var(--_icon-size);
+}
+.words {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+/* Each action after the words, 8 from what is before it; none, and nothing is kept for them. */
+::slotted([slot="action"]) {
+  margin-inline-start: var(--blazer-space-2);
+}
+/* Narrow, the actions go under the words, at the end, as Material's banner has them on a phone. */
+@container (max-width: 479.98px) {
+  .actions { grid-column: 2 / 4; }
+  ::slotted([slot="action"]) { margin-block-start: var(--blazer-space-2); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .banner { transition: none; }
+}

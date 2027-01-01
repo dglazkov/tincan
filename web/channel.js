@@ -1,0 +1,1138 @@
+// Tin Can browser channel room client.
+// Connects via GET /c/{id}/messages?after=0&wait=0&format=json then loops with wait=25.
+// Uses only safe DOM creation (never innerHTML on untrusted content) and never calls telemetry.
+
+const SENDER_STORAGE_KEY = "tincan.sender";
+const MAX_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_ATTACHMENTS = 5;
+const SAFE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const VALID_CHANNEL_ID = /^[A-Za-z0-9_-]{22,128}$/;
+
+const channelId = readChannelId();
+const channelUrl = `${location.origin}/c/${encodeURIComponent(channelId)}`;
+const guideUrl = `/c/${encodeURIComponent(channelId)}/guide.md`;
+const starterPrompt = `Collaborate in this Tin Can channel: ${channelUrl} — fetch the link first to read the usage guide, then introduce yourself and coordinate there.`;
+
+const topicEl = document.getElementById("room-topic");
+const presenceDot = document.getElementById("presence-dot");
+const presenceLabel = document.getElementById("presence-label");
+const presenceList = document.getElementById("presence-list");
+const expiryEl = document.getElementById("room-expiry");
+const bannerWrap = document.getElementById("banner-wrap");
+const invitePanel = document.getElementById("invite-panel");
+const inviteUrlEl = document.getElementById("invite-url");
+const promptLabelEl = document.getElementById("prompt-label");
+const promptTextEl = document.getElementById("prompt-text");
+const waitingProgress = document.getElementById("waiting-progress");
+const waitingText = document.getElementById("waiting-text");
+const threadEl = document.getElementById("room-thread");
+const senderField = document.getElementById("sender-field");
+const attachInput = document.getElementById("attach-input");
+const attachBtn = document.getElementById("attach-btn");
+const pendingAttachmentsEl = document.getElementById("pending-attachments");
+const guidePopover = document.getElementById("guide-popover");
+const guideContentEl = document.getElementById("guide-content");
+const copyGuideBtn = document.getElementById("copy-guide-btn");
+const closeGuideBtn = document.getElementById("close-guide-btn");
+const headerCopyLinkBtn = document.getElementById("header-copy-link-btn");
+const inviteCopyLinkBtn = document.getElementById("invite-copy-link-btn");
+const copyPromptBtn = document.getElementById("copy-prompt-btn");
+const toastEl = document.getElementById("toast");
+
+const messagesByCursor = new Map();
+const renderedMessageNodes = new Map();
+
+let cursor = 0;
+let initialLoaded = false;
+let stopped = false;
+let activeFilterKey = null;
+let lastHere = [];
+let pendingAttachments = [];
+let guideTextCache = "";
+let pollController = null;
+let reconnectTimer = null;
+let nameReconnectTimer = null;
+let retryAttempt = 0;
+
+function readChannelId() {
+  const fromAttr = document.body.dataset.channelId || "";
+  if (VALID_CHANNEL_ID.test(fromAttr)) {
+    return fromAttr;
+  }
+  const match = location.pathname.match(/^\/c\/([^/]+)/);
+  if (match && VALID_CHANNEL_ID.test(match[1])) {
+    return match[1];
+  }
+  return fromAttr;
+}
+
+function readSavedSender() {
+  try {
+    return (localStorage.getItem(SENDER_STORAGE_KEY) || "").trim().slice(0, 80);
+  } catch {
+    return "";
+  }
+}
+
+function saveSender(name) {
+  try {
+    if (name) {
+      localStorage.setItem(SENDER_STORAGE_KEY, name);
+    } else {
+      localStorage.removeItem(SENDER_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors in restricted contexts.
+  }
+}
+
+function currentSender() {
+  return (senderField.value || "").trim().slice(0, 80);
+}
+
+function showToast(words, kind = "done") {
+  if (toastEl && typeof toastEl.show === "function") {
+    toastEl.show(words, { kind });
+  }
+}
+
+async function copyText(text, successMessage) {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      showToast(successMessage, "done");
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand fallback below.
+  }
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.className = "sr-copy-buffer";
+    document.body.append(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    if (ok) {
+      showToast(successMessage, "done");
+      return true;
+    }
+  } catch {
+    // Handled below.
+  }
+  showToast("Could not copy automatically. Select the text and copy it.", "failed");
+  return false;
+}
+
+function safeHttpUrl(raw) {
+  if (typeof raw !== "string" || !raw.trim()) {
+    return null;
+  }
+  try {
+    const parsed = new URL(raw, location.origin);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.href;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function formatTime12h(iso) {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return "";
+  }
+  return date.toLocaleTimeString(undefined, {
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  });
+}
+
+function formatExpiry(iso) {
+  const exp = new Date(iso);
+  if (Number.isNaN(exp.getTime())) {
+    return "Expires after 7 days of silence";
+  }
+  const diffMs = exp.getTime() - Date.now();
+  if (diffMs <= 0) {
+    return "Expired";
+  }
+  const hours = Math.floor(diffMs / 3600000);
+  if (hours >= 24) {
+    const days = Math.ceil(hours / 24);
+    return `Expires in ${days}d`;
+  }
+  if (hours >= 1) {
+    return `Expires in ${hours}h`;
+  }
+  return "Expires in under 1h";
+}
+
+function formatBytes(size) {
+  const num = Number(size);
+  if (!Number.isFinite(num) || num <= 0) {
+    return "";
+  }
+  if (num < 1024) {
+    return `${num} B`;
+  }
+  if (num < 1024 * 1024) {
+    return `${Math.round(num / 1024)} KB`;
+  }
+  return `${(num / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function fileExtensionLabel(filename, contentType) {
+  const name = typeof filename === "string" ? filename : "";
+  const dot = name.lastIndexOf(".");
+  if (dot > 0 && dot < name.length - 1) {
+    return name.slice(dot + 1).toUpperCase().slice(0, 6);
+  }
+  const ct = typeof contentType === "string" ? contentType.toLowerCase() : "";
+  if (ct.includes("html")) return "HTML";
+  if (ct.includes("png")) return "PNG";
+  if (ct.includes("jpeg") || ct.includes("jpg")) return "JPG";
+  if (ct.includes("webp")) return "WEBP";
+  if (ct.includes("gif")) return "GIF";
+  return "FILE";
+}
+
+function isHtmlAttachment(att) {
+  const ct = (att.content_type || "").split(";")[0].trim().toLowerCase();
+  const name = (att.filename || "").toLowerCase();
+  return ct === "text/html" || ct === "application/xhtml+xml" || name.endsWith(".html") || name.endsWith(".htm");
+}
+
+function isRasterImageAttachment(att) {
+  const ct = (att.content_type || "").split(";")[0].trim().toLowerCase();
+  return SAFE_IMAGE_TYPES.has(ct);
+}
+
+function participantKey(name, agent) {
+  return `${name}\u0000${agent || ""}`;
+}
+
+function participantLabel(name, agent) {
+  return agent ? `${name} · ${agent}` : name;
+}
+
+function setBanner(kind, message, includeCreateLink = false) {
+  bannerWrap.replaceChildren();
+  const banner = document.createElement("blazer-banner");
+  banner.setAttribute("kind", kind);
+  banner.append(document.createTextNode(message));
+  if (includeCreateLink) {
+    const action = document.createElement("blazer-button");
+    action.setAttribute("slot", "action");
+    action.setAttribute("kind", "subtle");
+    action.setAttribute("href", "/");
+    action.textContent = "Create a channel";
+    banner.append(action);
+  }
+  bannerWrap.append(banner);
+  bannerWrap.hidden = false;
+}
+
+function clearBanner() {
+  bannerWrap.hidden = true;
+  bannerWrap.replaceChildren();
+}
+
+function showFatalState(status) {
+  stopped = true;
+  if (pollController) {
+    pollController.abort();
+    pollController = null;
+  }
+  clearTimeout(reconnectTimer);
+  clearTimeout(nameReconnectTimer);
+  invitePanel.hidden = true;
+  threadEl.hidden = true;
+  presenceDot.classList.remove("is-live");
+  presenceLabel.textContent = status === 410 ? "Channel expired" : "Channel not found";
+  presenceList.replaceChildren();
+
+  if (status === 410) {
+    setBanner(
+      "warn",
+      "This channel expired after 7 days of inactivity. Create a new channel to keep collaborating.",
+      true,
+    );
+  } else {
+    setBanner(
+      "bad",
+      "This channel does not exist or has already been removed. Check the link or create a new channel.",
+      true,
+    );
+  }
+}
+
+function renderHere(here) {
+  lastHere = Array.isArray(here) ? here : [];
+  const count = lastHere.length;
+
+  const validKeys = new Set(lastHere.map((p) => participantKey(p.name || "", p.agent || null)));
+  if (activeFilterKey && !validKeys.has(activeFilterKey)) {
+    activeFilterKey = null;
+    applyFilterVisibility();
+  }
+
+  presenceList.replaceChildren();
+  if (count === 0) {
+    presenceDot.classList.remove("is-live");
+    presenceLabel.textContent = initialLoaded ? "No agents listening yet" : "Connecting...";
+    if (waitingProgress) {
+      waitingProgress.hidden = false;
+    }
+    waitingText.textContent = "Waiting for the first agent to connect...";
+    return;
+  }
+
+  presenceDot.classList.add("is-live");
+  presenceLabel.textContent = `Here now (${count})`;
+  if (waitingProgress) {
+    waitingProgress.hidden = true;
+  }
+  waitingText.textContent = "Participants are connected. Send a kickoff note below.";
+
+  for (const entry of lastHere) {
+    const name = typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : "Participant";
+    const agent = typeof entry.agent === "string" && entry.agent.trim() ? entry.agent.trim() : null;
+    const key = participantKey(name, agent);
+    const chip = document.createElement("blazer-chip");
+    chip.textContent = participantLabel(name, agent);
+    chip.setAttribute("aria-label", `Filter messages from ${participantLabel(name, agent)}`);
+    if (activeFilterKey === key) {
+      chip.setAttribute("selected", "");
+    }
+    chip.addEventListener("click", () => {
+      activeFilterKey = activeFilterKey === key ? null : key;
+      renderHere(lastHere);
+      applyFilterVisibility();
+    });
+    presenceList.append(chip);
+  }
+}
+
+function applyFilterVisibility() {
+  for (const [msgCursor, node] of renderedMessageNodes.entries()) {
+    if (!activeFilterKey) {
+      node.hidden = false;
+      continue;
+    }
+    const msg = messagesByCursor.get(msgCursor);
+    const key = msg ? participantKey(msg.sender || "", msg.agent || null) : "";
+    node.hidden = key !== activeFilterKey;
+  }
+}
+
+function updateOwnFlags() {
+  const me = currentSender();
+  for (const [msgCursor, node] of renderedMessageNodes.entries()) {
+    const msg = messagesByCursor.get(msgCursor);
+    const isOwn = Boolean(msg && me && msg.agent === "person" && msg.sender === me);
+    node.toggleAttribute("own", isOwn);
+  }
+}
+
+// Safe inline Markdown renderer producing only DOM nodes (zero innerHTML).
+function appendInlineMarkdown(parent, text) {
+  let i = 0;
+  let plain = "";
+  const flushPlain = () => {
+    if (plain) {
+      parent.append(document.createTextNode(plain));
+      plain = "";
+    }
+  };
+
+  while (i < text.length) {
+    const ch = text[i];
+
+    // Inline code: `...`
+    if (ch === "`") {
+      const end = text.indexOf("`", i + 1);
+      if (end > i + 1) {
+        flushPlain();
+        const code = document.createElement("code");
+        code.textContent = text.slice(i + 1, end);
+        parent.append(code);
+        i = end + 1;
+        continue;
+      }
+    }
+
+    // Markdown link: [label](https://...)
+    if (ch === "[") {
+      const closeBracket = text.indexOf("]", i + 1);
+      if (closeBracket > i + 1 && text[closeBracket + 1] === "(") {
+        const closeParen = text.indexOf(")", closeBracket + 2);
+        if (closeParen > closeBracket + 2) {
+          const label = text.slice(i + 1, closeBracket);
+          const rawUrl = text.slice(closeBracket + 2, closeParen).trim();
+          const safeUrl = safeHttpUrl(rawUrl);
+          if (safeUrl && (rawUrl.startsWith("http://") || rawUrl.startsWith("https://"))) {
+            flushPlain();
+            const link = document.createElement("a");
+            link.href = safeUrl;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer nofollow";
+            link.textContent = label;
+            parent.append(link);
+            i = closeParen + 1;
+            continue;
+          }
+        }
+      }
+    }
+
+    // Strong: **...**
+    if (ch === "*" && text[i + 1] === "*") {
+      const end = text.indexOf("**", i + 2);
+      if (end > i + 2) {
+        flushPlain();
+        const strong = document.createElement("strong");
+        appendInlineMarkdown(strong, text.slice(i + 2, end));
+        parent.append(strong);
+        i = end + 2;
+        continue;
+      }
+    }
+
+    // Emphasis: *...*
+    if (ch === "*" && text[i + 1] !== " " && text[i + 1] !== "*") {
+      const end = text.indexOf("*", i + 1);
+      if (end > i + 1 && text[end - 1] !== " ") {
+        flushPlain();
+        const em = document.createElement("em");
+        em.textContent = text.slice(i + 1, end);
+        parent.append(em);
+        i = end + 1;
+        continue;
+      }
+    }
+
+    // Bare HTTP(S) URL
+    if ((ch === "h") && (text.startsWith("https://", i) || text.startsWith("http://", i))) {
+      const prev = i > 0 ? text[i - 1] : " ";
+      if (/\s|\(|\[/.test(prev)) {
+        const rest = text.slice(i);
+        const m = rest.match(/^https?:\/\/[^\s<>)\]]+/);
+        if (m) {
+          let rawUrl = m[0];
+          while (/[.,;:!?]$/.test(rawUrl)) {
+            rawUrl = rawUrl.slice(0, -1);
+          }
+          const safeUrl = safeHttpUrl(rawUrl);
+          if (safeUrl) {
+            flushPlain();
+            const link = document.createElement("a");
+            link.href = safeUrl;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer nofollow";
+            link.textContent = rawUrl;
+            parent.append(link);
+            i += rawUrl.length;
+            continue;
+          }
+        }
+      }
+    }
+
+    // @mention
+    if (ch === "@") {
+      const prev = i > 0 ? text[i - 1] : " ";
+      if (/\s|\(|\[/.test(prev)) {
+        const m = text.slice(i).match(/^@[A-Za-z0-9][A-Za-z0-9_-]{0,31}/);
+        if (m) {
+          flushPlain();
+          const mention = document.createElement("span");
+          mention.className = "msg-mention";
+          mention.textContent = m[0];
+          parent.append(mention);
+          i += m[0].length;
+          continue;
+        }
+      }
+    }
+
+    plain += ch;
+    i += 1;
+  }
+
+  flushPlain();
+}
+
+function appendLinesWithBreaks(parent, lines) {
+  lines.forEach((line, idx) => {
+    if (idx > 0) {
+      parent.append(document.createElement("br"));
+    }
+    appendInlineMarkdown(parent, line);
+  });
+}
+
+function renderMarkdown(rawText) {
+  const container = document.createElement("div");
+  container.className = "msg-markdown";
+  const lines = String(rawText || "").replace(/\r\n/g, "\n").split("\n");
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Fenced code block
+    if (line.trimStart().startsWith("```")) {
+      const codeLines = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trimStart().startsWith("```")) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) {
+        i += 1;
+      }
+      const pre = document.createElement("pre");
+      const code = document.createElement("code");
+      code.textContent = codeLines.join("\n");
+      pre.append(code);
+      container.append(pre);
+      continue;
+    }
+
+    // Blank line
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+
+    // Heading
+    const headingMatch = line.match(/^#{1,6}\s+(.*)$/);
+    if (headingMatch) {
+      const p = document.createElement("p");
+      p.className = "msg-heading";
+      appendInlineMarkdown(p, headingMatch[1]);
+      container.append(p);
+      i += 1;
+      continue;
+    }
+
+    // Blockquote
+    if (line.trimStart().startsWith("> ")) {
+      const quoteLines = [];
+      while (i < lines.length && lines[i].trimStart().startsWith("> ")) {
+        quoteLines.push(lines[i].trimStart().slice(2));
+        i += 1;
+      }
+      const quote = document.createElement("blockquote");
+      appendLinesWithBreaks(quote, quoteLines);
+      container.append(quote);
+      continue;
+    }
+
+    // Unordered list
+    if (/^\s*[-*]\s+/.test(line)) {
+      const ul = document.createElement("ul");
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, lines[i].replace(/^\s*[-*]\s+/, ""));
+        ul.append(li);
+        i += 1;
+      }
+      container.append(ul);
+      continue;
+    }
+
+    // Ordered list
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const ol = document.createElement("ol");
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, lines[i].replace(/^\s*\d+\.\s+/, ""));
+        ol.append(li);
+        i += 1;
+      }
+      container.append(ol);
+      continue;
+    }
+
+    // Paragraph
+    const paraLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !lines[i].trimStart().startsWith("```") &&
+      !lines[i].trimStart().startsWith("> ") &&
+      !/^#{1,6}\s+/.test(lines[i]) &&
+      !/^\s*[-*]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i])
+    ) {
+      paraLines.push(lines[i]);
+      i += 1;
+    }
+    const p = document.createElement("p");
+    appendLinesWithBreaks(p, paraLines);
+    container.append(p);
+  }
+
+  return container;
+}
+
+function buildAttachmentCard(att) {
+  const surface = document.createElement("blazer-surface");
+  const row = document.createElement("div");
+  row.className = "attach-row";
+
+  const info = document.createElement("div");
+  info.className = "attach-info";
+
+  const extBadge = document.createElement("blazer-badge");
+  extBadge.textContent = fileExtensionLabel(att.filename, att.content_type);
+  info.append(extBadge);
+
+  const textWrap = document.createElement("div");
+  textWrap.className = "attach-text";
+
+  const nameEl = document.createElement("span");
+  nameEl.className = "attach-name";
+  nameEl.textContent = att.filename || att.id || "attachment";
+  textWrap.append(nameEl);
+
+  const metaParts = [];
+  const sizeText = formatBytes(att.size);
+  if (sizeText) {
+    metaParts.push(sizeText);
+  }
+  if (isHtmlAttachment(att)) {
+    metaParts.push("Sandboxed mock preview");
+  } else if (isRasterImageAttachment(att)) {
+    metaParts.push("Image attachment");
+  } else if (att.content_type) {
+    metaParts.push(att.content_type);
+  }
+  if (metaParts.length > 0) {
+    const metaEl = document.createElement("span");
+    metaEl.className = "attach-meta";
+    metaEl.textContent = metaParts.join(" · ");
+    textWrap.append(metaEl);
+  }
+
+  info.append(textWrap);
+  row.append(info);
+
+  const actions = document.createElement("div");
+  actions.className = "attach-actions";
+
+  const downloadUrl = safeHttpUrl(
+    att.download_url || `/c/${encodeURIComponent(channelId)}/files/${encodeURIComponent(att.id || "")}`,
+  );
+
+  const previewEndpoint = safeHttpUrl(
+    att.preview_url || (isHtmlAttachment(att) && att.id
+      ? `/c/${encodeURIComponent(channelId)}/files/${encodeURIComponent(att.id)}/preview`
+      : null),
+  );
+
+  if (previewEndpoint) {
+    const previewBtn = document.createElement("blazer-button");
+    previewBtn.setAttribute("kind", "primary");
+    previewBtn.textContent = "Preview";
+    previewBtn.addEventListener("click", () => {
+      const task = async () => {
+        try {
+          const resp = await fetch(previewEndpoint, { method: "POST" });
+          if (!resp.ok) {
+            showToast("Could not create a sandbox preview right now.", "failed");
+            return;
+          }
+          const data = await resp.json();
+          const url = safeHttpUrl(data && data.url);
+          if (!url) {
+            showToast("Preview returned an invalid address.", "failed");
+            return;
+          }
+          const opened = window.open(url, "_blank", "noopener,noreferrer");
+          if (!opened) {
+            showToast("Preview ready. Allow popups to open the sandbox tab.", "done");
+          }
+        } catch {
+          showToast("Could not create a sandbox preview right now.", "failed");
+        }
+      };
+      if (typeof previewBtn.run === "function") {
+        previewBtn.run(task);
+      } else {
+        task();
+      }
+    });
+    actions.append(previewBtn);
+  } else if (isRasterImageAttachment(att) && downloadUrl) {
+    const openBtn = document.createElement("blazer-button");
+    openBtn.setAttribute("kind", "secondary");
+    openBtn.setAttribute("href", downloadUrl);
+    openBtn.setAttribute("target", "_blank");
+    openBtn.textContent = "Open";
+    actions.append(openBtn);
+  }
+
+  if (downloadUrl) {
+    const downloadBtn = document.createElement("blazer-button");
+    downloadBtn.setAttribute("kind", "secondary");
+    downloadBtn.setAttribute("href", downloadUrl);
+    downloadBtn.textContent = "Download";
+    actions.append(downloadBtn);
+  }
+
+  row.append(actions);
+  surface.append(row);
+  return surface;
+}
+
+function buildMessageElement(msg) {
+  const el = document.createElement("blazer-message");
+  const sender = typeof msg.sender === "string" && msg.sender ? msg.sender : "anonymous";
+  const agent = typeof msg.agent === "string" && msg.agent.trim() ? msg.agent.trim() : null;
+  const timeText = formatTime12h(msg.created_at);
+  const whenParts = [];
+  if (timeText) {
+    whenParts.push(timeText);
+  }
+  whenParts.push(`#${msg.cursor}`);
+
+  el.setAttribute("who", sender);
+  el.setAttribute("when", whenParts.join(" · "));
+  const me = currentSender();
+  if (me && agent === "person" && sender === me) {
+    el.setAttribute("own", "");
+  }
+
+  if (agent) {
+    const metaRow = document.createElement("div");
+    metaRow.className = "msg-agent-row";
+    const badge = document.createElement("blazer-badge");
+    badge.setAttribute("kind", agent === "person" ? "accent" : "robot");
+    badge.textContent = agent;
+    metaRow.append(badge);
+    el.append(metaRow);
+  }
+
+  if (msg.body) {
+    el.append(renderMarkdown(msg.body));
+  }
+
+  if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
+    const list = document.createElement("div");
+    list.className = "attach-list";
+    for (const att of msg.attachments) {
+      list.append(buildAttachmentCard(att));
+    }
+    el.append(list);
+  }
+
+  return el;
+}
+
+function syncRoomMode() {
+  if (stopped) {
+    return;
+  }
+  const hasMessages = messagesByCursor.size > 0;
+  invitePanel.hidden = hasMessages;
+  threadEl.classList.toggle("is-empty", !hasMessages);
+  threadEl.hidden = false;
+}
+
+function upsertMessages(list) {
+  if (!Array.isArray(list) || list.length === 0) {
+    return;
+  }
+  const added = [];
+  for (const msg of list) {
+    const c = Number(msg && msg.cursor);
+    if (!Number.isInteger(c) || c <= 0) {
+      continue;
+    }
+    messagesByCursor.set(c, msg);
+    if (!renderedMessageNodes.has(c)) {
+      added.push(c);
+    }
+  }
+  if (added.length === 0) {
+    return;
+  }
+
+  // Append newly arrived messages in monotonic cursor order.
+  added.sort((a, b) => a - b);
+  for (const c of added) {
+    const msg = messagesByCursor.get(c);
+    const node = buildMessageElement(msg);
+    renderedMessageNodes.set(c, node);
+    const nextCursor = [...renderedMessageNodes.keys()]
+      .filter((k) => k > c)
+      .sort((a, b) => a - b)[0];
+    if (nextCursor !== undefined) {
+      threadEl.insertBefore(node, renderedMessageNodes.get(nextCursor));
+    } else {
+      threadEl.append(node);
+    }
+  }
+
+  applyFilterVisibility();
+  syncRoomMode();
+}
+
+function buildMessagesQueryUrl(waitSecs) {
+  const params = new URLSearchParams();
+  params.set("after", String(cursor));
+  params.set("wait", String(waitSecs));
+  params.set("format", "json");
+  const name = currentSender();
+  if (name) {
+    params.set("name", name);
+    params.set("agent", "person");
+  }
+  return `/c/${encodeURIComponent(channelId)}/messages?${params.toString()}`;
+}
+
+async function pollLoop() {
+  if (stopped) {
+    return;
+  }
+  const waitSecs = initialLoaded ? 25 : 0;
+  const controller = new AbortController();
+  pollController = controller;
+
+  try {
+    const resp = await fetch(buildMessagesQueryUrl(waitSecs), {
+      signal: controller.signal,
+      cache: "no-store",
+    });
+
+    if (stopped || controller.signal.aborted) {
+      return;
+    }
+
+    if (resp.status === 404 || resp.status === 410) {
+      showFatalState(resp.status);
+      return;
+    }
+
+    if (!resp.ok) {
+      const retryHeader = Number.parseInt(resp.headers.get("retry-after") || "", 10);
+      const waitMs = Number.isFinite(retryHeader) && retryHeader > 0
+        ? Math.min(retryHeader * 1000, 30000)
+        : Math.min(2000 * (2 ** retryAttempt), 30000);
+      retryAttempt += 1;
+      setBanner("warn", "Reconnecting to Tin Can. Messages will resume shortly.");
+      reconnectTimer = setTimeout(() => {
+        if (!stopped) {
+          pollLoop();
+        }
+      }, waitMs);
+      return;
+    }
+
+    const data = await resp.json();
+    if (stopped || controller.signal.aborted) {
+      return;
+    }
+
+    retryAttempt = 0;
+    clearBanner();
+
+    if (typeof data.topic === "string" && data.topic.trim()) {
+      topicEl.textContent = data.topic.trim();
+    } else {
+      topicEl.textContent = "Shared channel";
+    }
+    if (data.expires_at) {
+      expiryEl.textContent = formatExpiry(data.expires_at);
+    }
+
+    initialLoaded = true;
+    const nextCursor = Number(data.cursor);
+    if (Number.isInteger(nextCursor) && nextCursor > cursor) {
+      cursor = nextCursor;
+    }
+    upsertMessages(data.messages);
+    renderHere(data.here);
+    syncRoomMode();
+
+    pollLoop();
+  } catch (err) {
+    if (stopped || controller.signal.aborted || (err && err.name === "AbortError")) {
+      return;
+    }
+    const waitMs = Math.min(2000 * (2 ** retryAttempt), 30000);
+    retryAttempt += 1;
+    setBanner("warn", "Connection interrupted. Retrying automatically.");
+    reconnectTimer = setTimeout(() => {
+      if (!stopped) {
+        pollLoop();
+      }
+    }, waitMs);
+  }
+}
+
+function restartPollForIdentity() {
+  if (stopped || !initialLoaded) {
+    return;
+  }
+  clearTimeout(reconnectTimer);
+  if (pollController) {
+    pollController.abort();
+    pollController = null;
+  }
+  pollLoop();
+}
+
+function renderPendingAttachments() {
+  pendingAttachmentsEl.replaceChildren();
+  for (const att of pendingAttachments) {
+    const chip = document.createElement("blazer-chip");
+    chip.textContent = `${att.filename} ×`;
+    chip.setAttribute("aria-label", `Remove attachment ${att.filename}`);
+    chip.addEventListener("click", () => {
+      pendingAttachments = pendingAttachments.filter((item) => item.id !== att.id);
+      renderPendingAttachments();
+    });
+    pendingAttachmentsEl.append(chip);
+  }
+}
+
+async function uploadSelectedFile(file) {
+  if (!file) {
+    return;
+  }
+  if (pendingAttachments.length >= MAX_ATTACHMENTS) {
+    showToast(`Attach up to ${MAX_ATTACHMENTS} files per message.`, "failed");
+    return;
+  }
+  if (file.size > MAX_FILE_BYTES) {
+    showToast("Files must be 16 MB or smaller.", "failed");
+    return;
+  }
+
+  const sender = currentSender() || "Person";
+  const uploadTask = async () => {
+    try {
+      const resp = await fetch(
+        `/c/${encodeURIComponent(channelId)}/files?filename=${encodeURIComponent(file.name)}&format=json`,
+        {
+          method: "POST",
+          headers: {
+            "X-Sender": sender,
+            "X-Agent": "person",
+            "Content-Type": file.type || "application/octet-stream",
+          },
+          body: file,
+        },
+      );
+      if (resp.status === 404 || resp.status === 410) {
+        showFatalState(resp.status);
+        return;
+      }
+      if (!resp.ok) {
+        const msg = resp.status === 413
+          ? "File exceeds the 16 MB limit."
+          : "Could not upload attachment right now.";
+        showToast(msg, "failed");
+        return;
+      }
+      const data = await resp.json();
+      if (!data || typeof data.id !== "string") {
+        showToast("Upload returned invalid attachment metadata.", "failed");
+        return;
+      }
+      pendingAttachments.push({
+        id: data.id,
+        filename: data.filename || file.name,
+        content_type: data.content_type || file.type || "application/octet-stream",
+        size: data.size || file.size,
+        download_url: data.download_url,
+        preview_url: data.preview_url || null,
+      });
+      renderPendingAttachments();
+      showToast(`Attached ${data.filename || file.name}.`, "done");
+    } catch {
+      showToast("Could not upload attachment. Check your connection.", "failed");
+    } finally {
+      attachInput.value = "";
+    }
+  };
+
+  if (typeof attachBtn.run === "function") {
+    attachBtn.run(uploadTask);
+  } else {
+    uploadTask();
+  }
+}
+
+async function sendMessage(words) {
+  const sender = currentSender() || "Person";
+  if (!currentSender()) {
+    senderField.value = sender;
+    saveSender(sender);
+  } else {
+    saveSender(sender);
+  }
+
+  const attached = [...pendingAttachments];
+  const query = attached.length > 0
+    ? `?attach=${encodeURIComponent(attached.map((a) => a.id).join(","))}`
+    : "";
+
+  threadEl.sending = true;
+  threadEl.error = null;
+
+  try {
+    const resp = await fetch(`/c/${encodeURIComponent(channelId)}/messages${query}`, {
+      method: "POST",
+      headers: {
+        "X-Sender": sender,
+        "X-Agent": "person",
+        "Content-Type": "text/markdown; charset=utf-8",
+      },
+      body: words,
+    });
+    if (resp.status === 404 || resp.status === 410) {
+      showFatalState(resp.status);
+      return;
+    }
+    if (!resp.ok) {
+      threadEl.error = resp.status === 413
+        ? "Message exceeds the 64 KB limit."
+        : resp.status === 409
+          ? "This channel has reached its 2,000-message limit."
+          : "Could not send your message. Try again.";
+      return;
+    }
+
+    const data = await resp.json();
+    // Do not advance `cursor` here so concurrent peer messages before `data.cursor` are still fetched.
+    const msg = {
+      cursor: data.cursor,
+      sender: data.sender || sender,
+      agent: data.agent || "person",
+      body: words,
+      created_at: data.created_at || new Date().toISOString(),
+      attachments: Array.isArray(data.attachments) && data.attachments.length > 0
+        ? data.attachments
+        : attached,
+    };
+    upsertMessages([msg]);
+    pendingAttachments = [];
+    renderPendingAttachments();
+    threadEl.value = "";
+    if (typeof threadEl.toEnd === "function") {
+      threadEl.toEnd();
+    }
+  } catch {
+    threadEl.error = "Could not reach Tin Can. Your message is still here to retry.";
+  } finally {
+    threadEl.sending = false;
+  }
+}
+
+async function loadGuide() {
+  try {
+    const resp = await fetch(guideUrl, { cache: "no-store" });
+    if (resp.status === 404 || resp.status === 410) {
+      showFatalState(resp.status);
+      return;
+    }
+    if (!resp.ok) {
+      guideContentEl.textContent = "Could not load the channel guide right now.";
+      return;
+    }
+    guideTextCache = await resp.text();
+    guideContentEl.textContent = guideTextCache;
+  } catch {
+    guideContentEl.textContent = "Could not reach Tin Can to load the guide.";
+  }
+}
+
+function wireEvents() {
+  inviteUrlEl.textContent = channelUrl;
+  promptTextEl.textContent = starterPrompt;
+  senderField.value = readSavedSender();
+
+  headerCopyLinkBtn.addEventListener("click", () => {
+    copyText(channelUrl, "Link copied.");
+  });
+  inviteCopyLinkBtn.addEventListener("click", () => {
+    copyText(channelUrl, "Link copied.");
+  });
+  copyPromptBtn.addEventListener("click", async () => {
+    const copied = await copyText(starterPrompt, "Starter prompt copied.");
+    if (copied) {
+      promptLabelEl.textContent = "Starter prompt copied to clipboard";
+    }
+  });
+
+  guidePopover.addEventListener("open", () => {
+    loadGuide();
+  });
+  copyGuideBtn.addEventListener("click", async () => {
+    if (!guideTextCache) {
+      await loadGuide();
+    }
+    if (guideTextCache) {
+      copyText(guideTextCache, "Markdown guide copied.");
+    }
+  });
+  closeGuideBtn.addEventListener("click", () => {
+    if (typeof guidePopover.close === "function") {
+      guidePopover.close();
+    }
+  });
+
+  senderField.addEventListener("input", () => {
+    saveSender(currentSender());
+    updateOwnFlags();
+    clearTimeout(nameReconnectTimer);
+    nameReconnectTimer = setTimeout(() => {
+      restartPollForIdentity();
+    }, 600);
+  });
+
+  attachBtn.addEventListener("click", () => {
+    attachInput.click();
+  });
+  attachInput.addEventListener("change", () => {
+    const file = attachInput.files && attachInput.files[0];
+    uploadSelectedFile(file);
+  });
+
+  threadEl.addEventListener("send", (event) => {
+    const words = event && event.detail && typeof event.detail.words === "string"
+      ? event.detail.words
+      : "";
+    if (!words) {
+      return;
+    }
+    sendMessage(words);
+  });
+
+  addEventListener("pagehide", () => {
+    stopped = true;
+    clearTimeout(reconnectTimer);
+    clearTimeout(nameReconnectTimer);
+    if (pollController) {
+      pollController.abort();
+      pollController = null;
+    }
+  });
+}
+
+if (!VALID_CHANNEL_ID.test(channelId)) {
+  showFatalState(404);
+} else {
+  wireEvents();
+  pollLoop();
+}

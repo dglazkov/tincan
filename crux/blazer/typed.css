@@ -1,0 +1,19 @@
+/* The box a number of a range is typed in (crux#485), by typed.ts: laid over the value, in the place the host gives `.typed`,
+   in the value's own size and ink, on the control's fill, its ring the host's focus ring. */
+.typed {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0 var(--blazer-space-1);
+  border: 0;
+  border-radius: var(--blazer-radius-control);
+  outline: 2px solid var(--_ring);
+  outline-offset: 0;
+  background: var(--blazer-color-surface);
+  color: var(--blazer-color-ink);
+  font: inherit;
+  font-size: var(--_value-size);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--_value-line);
+  text-align: end;
+}
+.typed[readonly] { cursor: default; }

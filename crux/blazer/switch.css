@@ -1,0 +1,70 @@
+:host {
+  --_radius: var(--blazer-switch-radius, var(--blazer-radius-chip));
+  --_height: var(--blazer-switch-height, 30px);
+  --_target: var(--blazer-switch-target, 48px);
+  --_padding: var(--blazer-switch-padding, 10px);
+  --_gap: var(--blazer-switch-gap, var(--blazer-space-2));
+  --_size: var(--blazer-switch-font-size, var(--blazer-type-size-label));
+  --_line-height: var(--blazer-switch-line-height, var(--blazer-type-line-label));
+  --_weight: var(--blazer-switch-weight, var(--blazer-type-weight-regular));
+  --_ink: var(--blazer-switch-ink, var(--blazer-color-ink-2));
+  --_ring: var(--blazer-switch-ring, var(--blazer-color-accent));
+  --_off: var(--blazer-switch-off, var(--blazer-color-line-strong));
+  --_on: var(--blazer-switch-on, var(--blazer-color-robot));
+  --_thumb: var(--blazer-switch-thumb, var(--blazer-color-thumb));
+  --_width: var(--blazer-switch-width, 36px);
+  --_high: var(--blazer-switch-track-height, 20px);
+  --_inset: var(--blazer-switch-inset, 2px);
+  --_travel: calc(var(--_width) - var(--_high));
+  display: inline-flex;
+  max-width: 100%;
+  vertical-align: middle;
+}
+.face {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--_gap);
+  box-sizing: border-box;
+  min-width: 0;
+  height: 100%;
+  padding: 0 4px 0 var(--_padding);
+  border-radius: var(--_radius);
+  color: var(--_ink);
+  font-family: var(--blazer-type-family-sans);
+  font-size: var(--_size);
+  font-weight: var(--_weight);
+  line-height: var(--_line-height);
+}
+.track {
+  position: relative;
+  flex: none;
+  width: var(--_width);
+  height: var(--_high);
+  border-radius: calc(var(--_high) / 2);
+  background-color: var(--_off);
+  transition: background-color var(--blazer-motion-duration-state);
+}
+.thumb {
+  position: absolute;
+  top: var(--_inset);
+  left: var(--_inset);
+  width: calc(var(--_high) - 2 * var(--_inset));
+  height: calc(var(--_high) - 2 * var(--_inset));
+  border-radius: 50%;
+  background-color: var(--_thumb);
+  transform: translateX(0) scale(1);
+  transition: transform var(--blazer-motion-duration-press) var(--blazer-motion-easing-spring);
+}
+:host([checked]) .track { background-color: var(--_on); }
+:host([checked]) .thumb { transform: translateX(var(--_travel)) scale(1); }
+:host([state="pressed"]) .layer::after { display: none; }
+.control:active .thumb, :host([state="pressed"]) .thumb { transform: translateX(0) scale(var(--blazer-motion-press-thumb)); }
+:host([checked]) .control:active .thumb, :host([checked][state="pressed"]) .thumb {
+  transform: translateX(var(--_travel)) scale(var(--blazer-motion-press-thumb));
+}
+@media (prefers-reduced-motion: reduce) {
+  .track, .thumb { transition: none; }
+  .control:active .thumb, :host([state="pressed"]) .thumb { transform: translateX(0) scale(1); }
+  :host([checked]) .control:active .thumb, :host([checked][state="pressed"]) .thumb { transform: translateX(var(--_travel)) scale(1); }
+}

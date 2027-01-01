@@ -1,0 +1,66 @@
+:host {
+  --_time: var(--blazer-snackbar-time, 6s);
+  --_radius: var(--blazer-snackbar-radius, var(--blazer-radius-float));
+  --_fill: var(--blazer-snackbar-fill, var(--blazer-color-ink));
+  --_ink: var(--blazer-snackbar-ink, var(--blazer-color-ground));
+  --_action-ink: var(--blazer-snackbar-action-ink, color-mix(in srgb, var(--blazer-color-ground) 65%, var(--blazer-color-accent)));
+  --_bad: var(--blazer-snackbar-bad, var(--blazer-color-bad));
+  --_shadow: var(--blazer-snackbar-shadow, var(--blazer-shadow-float));
+  --_padding: var(--blazer-snackbar-padding, var(--blazer-space-4));
+  --_inset: var(--blazer-snackbar-inset, var(--blazer-space-1));
+  --_gap: var(--blazer-snackbar-gap, var(--blazer-space-2));
+  --_most: var(--blazer-snackbar-max-width, 560px);
+  --_size: var(--blazer-snackbar-font-size, var(--blazer-type-size-label));
+  --_line-height: var(--blazer-snackbar-line-height, var(--blazer-type-line-label));
+  --_icon: var(--blazer-snackbar-icon, 16px);
+  display: inline-flex;
+  max-width: 100%;
+  vertical-align: middle;
+}
+:host(:not([open]):not([data-exiting])) { display: none; }
+.snackbar {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: var(--_gap);
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: var(--_most);
+  padding: var(--_inset) var(--_inset) var(--_inset) var(--_padding);
+  border-radius: var(--_radius);
+  background-color: var(--_fill);
+  color: var(--_ink);
+  font-family: var(--blazer-type-family-sans);
+  font-size: var(--_size);
+  line-height: var(--_line-height);
+  /* Its action's ink and its close button's, said here, where its own are, and inherited by both: said on the buttons, each
+     would read its own --_ink. */
+  --blazer-button-subtle-ink: var(--_action-ink);
+  --blazer-icon-button-subtle-ink: var(--_ink);
+  transition:
+    opacity var(--blazer-motion-duration-state) var(--blazer-motion-easing-quick),
+    translate var(--blazer-motion-duration-state) var(--blazer-motion-easing-quick);
+}
+@starting-style {
+  .snackbar { opacity: 0; translate: 0 8px; }
+}
+.snackbar[data-ending-style] { opacity: 0; translate: 0 8px; }
+.mark {
+  display: none;
+  flex: none;
+  width: var(--_icon);
+  height: var(--_icon);
+  margin-inline-start: calc(var(--_inset) * -1);
+  color: var(--_bad);
+}
+:host([kind="failed"]) .mark { display: block; }
+.words {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: var(--_inset) 0;
+  overflow-wrap: anywhere;
+}
+::slotted([slot="action"]), .close { flex: none; }
+@media (prefers-reduced-motion: reduce) {
+  .snackbar { transition: none; }
+}

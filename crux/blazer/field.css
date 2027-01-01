@@ -1,0 +1,132 @@
+:host {
+  --_radius: var(--blazer-field-radius, var(--blazer-radius-control));
+  --_height: var(--blazer-field-height, 38px);
+  --_target: var(--blazer-field-target, 48px);
+  --_padding: var(--blazer-field-padding, 10px);
+  --_lines-padding: var(--blazer-field-lines-padding, var(--blazer-space-2));
+  --_gap: var(--blazer-field-gap, var(--blazer-space-1));
+  --_size: var(--blazer-field-font-size, var(--blazer-type-size-body));
+  --_line-height: var(--blazer-field-line-height, var(--blazer-type-line-body));
+  --_ink: var(--blazer-field-ink, var(--blazer-color-ink));
+  --_fill: var(--blazer-field-fill, var(--blazer-color-surface));
+  --_line: var(--blazer-field-line, var(--blazer-color-line-strong));
+  --_hover-line: var(--blazer-field-hover-line, var(--blazer-color-ink-3));
+  --_placeholder: var(--blazer-field-placeholder, var(--blazer-color-ink-3));
+  --_ring: var(--blazer-field-ring, var(--blazer-color-accent));
+  --_label-size: var(--blazer-field-label-size, var(--blazer-type-size-label));
+  --_label-line: var(--blazer-field-label-line, var(--blazer-type-line-label));
+  --_label-weight: var(--blazer-field-label-weight, var(--blazer-type-weight-strong));
+  --_label-ink: var(--blazer-field-label-ink, var(--blazer-color-ink));
+  --_note-size: var(--blazer-field-note-size, var(--blazer-type-size-caption));
+  --_note-line: var(--blazer-field-note-line, var(--blazer-type-line-caption));
+  --_note-ink: var(--blazer-field-note-ink, var(--blazer-color-ink-3));
+  display: block;
+  max-width: 100%;
+  font-family: var(--blazer-type-family-sans);
+}
+:host([hidden]) { display: none; }
+:host([disabled]), :host([state]) { pointer-events: none; }
+:host([readonly]) {
+  --_fill: var(--blazer-field-readonly-fill, var(--blazer-color-sunk));
+  --_hover-line: var(--_line);
+}
+:host([error]:not([error=""])) {
+  --_line: var(--blazer-field-error, var(--blazer-color-bad-ink));
+  --_hover-line: var(--_line);
+  --_ring: var(--_line);
+  --_note-ink: var(--_line);
+}
+:host([disabled]), :host(:disabled) { opacity: var(--blazer-state-disabled); }
+.field { display: block; }
+.label {
+  display: block;
+  margin-bottom: var(--_gap);
+  overflow: hidden;
+  color: var(--_label-ink);
+  font-size: var(--_label-size);
+  font-weight: var(--_label-weight);
+  line-height: var(--_label-line);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.box {
+  position: relative;
+  display: block;
+}
+.target {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 100%;
+  height: max(100%, var(--_target));
+  transform: translateY(-50%);
+}
+.control {
+  position: relative;
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: var(--_height);
+  margin: 0;
+  padding: 0 var(--_padding);
+  border: 1px solid var(--_line);
+  border-radius: var(--_radius);
+  background-color: var(--_fill);
+  color: var(--_ink);
+  font-family: inherit;
+  font-size: var(--_size);
+  line-height: var(--_line-height);
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color var(--blazer-motion-duration-state),
+    border-color var(--blazer-motion-duration-state);
+}
+textarea.control {
+  height: auto;
+  min-height: var(--_height);
+  padding: var(--_lines-padding) var(--_padding);
+  resize: vertical;
+}
+.control::placeholder {
+  color: var(--_placeholder);
+  opacity: 1;
+}
+@media (hover: hover) {
+  .control:hover { border-color: var(--_hover-line); }
+}
+:host([state="hover"]) .control { border-color: var(--_hover-line); }
+.control:focus { outline: none; }
+.control:focus-visible, :host([state="focus"]) .control {
+  outline: 2px solid var(--_ring);
+  outline-offset: 2px;
+}
+/* A number's words, the page's, in its box while it is not typed in: its digits hidden under them, shown as it is focused. */
+.said {
+  position: absolute;
+  top: 0;
+  left: 0;
+  box-sizing: border-box;
+  width: 100%;
+  height: var(--_height);
+  padding: 0 calc(var(--_padding) + 1px);
+  overflow: hidden;
+  color: var(--_ink);
+  font-size: var(--_size);
+  line-height: var(--_height);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.box:has(.said) .control:not(:focus) { color: transparent; }
+.control:focus + .said { visibility: hidden; }
+.note {
+  display: block;
+  margin-top: var(--_gap);
+  color: var(--_note-ink);
+  font-size: var(--_note-size);
+  line-height: var(--_note-line);
+  transition: color var(--blazer-motion-duration-state);
+}
+@media (prefers-reduced-motion: reduce) {
+  .control, .note { transition: none; }
+}

@@ -1,0 +1,86 @@
+:host {
+  --_radius: var(--blazer-checkbox-radius, var(--blazer-radius-chip));
+  --_height: var(--blazer-checkbox-height, 30px);
+  --_target: var(--blazer-checkbox-target, 48px);
+  --_inset: var(--blazer-checkbox-inset, 4px);
+  --_padding: var(--blazer-checkbox-padding, 10px);
+  --_gap: var(--blazer-checkbox-gap, var(--blazer-space-2));
+  --_size: var(--blazer-checkbox-font-size, var(--blazer-type-size-label));
+  --_line-height: var(--blazer-checkbox-line-height, var(--blazer-type-line-label));
+  --_weight: var(--blazer-checkbox-weight, var(--blazer-type-weight-regular));
+  --_ink: var(--blazer-checkbox-ink, var(--blazer-color-ink-2));
+  --_ring: var(--blazer-checkbox-ring, var(--blazer-color-accent));
+  --_box: var(--blazer-checkbox-box, 22px);
+  --_line: var(--blazer-checkbox-line, 2px);
+  --_off: var(--blazer-checkbox-off, var(--blazer-color-line-strong));
+  --_on: var(--blazer-checkbox-on, var(--blazer-color-accent-fill));
+  --_tick: var(--blazer-checkbox-tick, var(--blazer-color-on-accent));
+  display: inline-flex;
+  max-width: 100%;
+  vertical-align: middle;
+}
+.face {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--_gap);
+  box-sizing: border-box;
+  min-width: 0;
+  height: 100%;
+  padding: 0 var(--_padding) 0 var(--_inset);
+  border-radius: var(--_radius);
+  color: var(--_ink);
+  font-family: var(--blazer-type-family-sans);
+  font-size: var(--_size);
+  font-weight: var(--_weight);
+  line-height: var(--_line-height);
+}
+:host(:empty) .face { padding-right: var(--_inset); }
+:host(:empty) .label { display: none; }
+.box {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: var(--_box);
+  height: var(--_box);
+  border: var(--_line) solid var(--_off);
+  border-radius: 50%;
+  transition:
+    background-color var(--blazer-motion-duration-state),
+    border-color var(--blazer-motion-duration-state);
+}
+.tick {
+  width: calc(var(--_box) * 6 / 11);
+  height: calc(var(--_box) * 6 / 11);
+  fill: none;
+  stroke: var(--_tick);
+  stroke-width: 3.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0;
+  transition: opacity var(--blazer-motion-duration-state);
+}
+:host([checked]) .box { background-color: var(--_on); border-color: var(--_on); }
+:host([checked]) .tick { opacity: 1; }
+input.target {
+  z-index: 1;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  appearance: none;
+  cursor: pointer;
+}
+:host([disabled]) input.target, :host(:disabled) input.target { cursor: default; }
+.control:has(input:focus-visible) {
+  outline: 2px solid var(--_ring);
+  outline-offset: 2px;
+}
+:host([state="pressed"]) .layer::after { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .box, .tick { transition: none; }
+}

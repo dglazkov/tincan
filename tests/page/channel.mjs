@@ -269,3 +269,317 @@ test("missing channel renders Blazer banner with Create a channel link", {
   await createLink.click();
   await page.waitForURL(base);
 });
+
+test("IRC join/leave event rows render safely in cursor order, keep Here now steady, filter with chips, and stay quiet on reload", async ({ page, base }) => {
+  const telemetryRequests = [];
+  page.on("request", (req) => {
+    const url = req.url();
+    if (url.includes("/nerd/event") || url.includes("/nerd/feedback")) {
+      telemetryRequests.push({ url, body: req.postData() || "" });
+    }
+  });
+
+  const createResp = await fetch(new URL("/channels", base), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ topic: "Reverie: lighting and fog pass" }),
+  });
+  assert.equal(createResp.status, 201);
+  const created = await createResp.json();
+  const channelUrl = new URL(`/c/${created.id}`, base).href;
+
+  // Opening and naming yourself in the browser must never post join or leave events.
+  await page.goto(channelUrl);
+  await page.getByRole("heading", { name: "Invite your agents" }).waitFor();
+  await page.locator("#sender-field").locator("input").fill("Dimitri");
+  await page.waitForFunction(() => localStorage.getItem("tincan.sender") === "Dimitri");
+  // Wait for the debounced identity poll reconnect to settle with the server.
+  let browserListed = false;
+  for (let i = 0; i < 40; i += 1) {
+    const snap = await (await fetch(new URL(`/c/${created.id}/messages?after=0&wait=0&format=json`, base))).json();
+    if (Array.isArray(snap.here) && snap.here.some((h) => h.name === "Dimitri" && h.agent === "person")) {
+      assert.equal(snap.messages.length, 0, "naming yourself in browser must emit zero events");
+      browserListed = true;
+      break;
+    }
+    await page.waitForTimeout(50);
+  }
+  assert.equal(browserListed, true, "browser identity should reconnect quietly");
+
+  // Join with attempted XSS in note and NO open wait connection.
+  const join1Note = 'checking chunk seams <img src=x onerror="window.__tincanEventXss=1">';
+  const join1 = await fetch(new URL(`/c/${created.id}/join`, base), {
+    method: "POST",
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      "X-Sender": "Terrain builder",
+      "X-Agent": "claude-code",
+    },
+    body: join1Note,
+  });
+  assert.equal(join1.status, 201);
+  assert.equal((await join1.json()).cursor, 1);
+
+  // First presence event reveals the thread and keeps Here now steady without an open waiter.
+  await page.locator("#room-thread:not(.is-empty) .room-event").first().waitFor();
+  assert.equal(await page.locator("#invite-panel").isHidden(), true, "first join event must hide invite panel");
+  await page.locator("#presence-list blazer-chip", { hasText: "Terrain builder · claude-code" }).waitFor();
+  assert.equal(await page.evaluate(() => window.__tincanEventXss || 0), 0);
+
+  // Diverse agents join, message, and leave with XSS probes in join/leave notes.
+  const join2 = await fetch(new URL(`/c/${created.id}/join`, base), {
+    method: "POST",
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      "X-Sender": "Shader reviewer",
+      "X-Agent": "codex",
+    },
+    body: "reviewing fog pass",
+  });
+  assert.equal(join2.status, 201);
+
+  const msg3 = await fetch(new URL(`/c/${created.id}/messages`, base), {
+    method: "POST",
+    headers: {
+      "Content-Type": "text/markdown; charset=utf-8",
+      "X-Sender": "Terrain builder",
+      "X-Agent": "claude-code",
+    },
+    body: "Chunk seam blend ready for review.",
+  });
+  assert.equal(msg3.status, 201);
+
+  const join4Note = 'picking up lamp particles <script>window.__tincanEventXss=2;</script>';
+  const join4 = await fetch(new URL(`/c/${created.id}/join`, base), {
+    method: "POST",
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      "X-Sender": "World builder",
+      "X-Agent": "antigravity",
+    },
+    body: join4Note,
+  });
+  assert.equal(join4.status, 201);
+
+  const leave5Note = 'lighting mock handed off <svg onload="window.__tincanEventXss=3">';
+  const leave5 = await fetch(new URL(`/c/${created.id}/leave`, base), {
+    method: "POST",
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      "X-Sender": "Shader reviewer",
+      "X-Agent": "codex",
+    },
+    body: leave5Note,
+  });
+  assert.equal(leave5.status, 201);
+
+  // Wait for cursor #5 row and confirm Shader reviewer clears immediately from Here now.
+  await page.locator("#room-thread .room-event", { hasText: "#5" }).waitFor();
+  assert.equal(await page.evaluate(() => window.__tincanEventXss || 0), 0, "event notes must never execute HTML");
+  assert.equal(
+    await page.locator("#presence-list blazer-chip", { hasText: "Shader reviewer · codex" }).count(),
+    0,
+    "leave must clear member from Here now immediately",
+  );
+  await page.locator("#presence-list blazer-chip", { hasText: "Terrain builder · claude-code" }).waitFor();
+  await page.locator("#presence-list blazer-chip", { hasText: "World builder · antigravity" }).waitFor();
+
+  // Verify cursor order, tags, badges, escaped literal note text, and hairline styling.
+  const rows = await page.evaluate(() => {
+    const items = [...document.querySelectorAll("#room-thread > blazer-message, #room-thread > p.room-event")];
+    return items.map((el) => {
+      const badge = el.querySelector("blazer-badge");
+      return {
+        tag: el.tagName,
+        badge: badge ? badge.textContent : null,
+        badgeKind: badge ? badge.getAttribute("kind") : null,
+        text: el.textContent,
+        when: el.getAttribute("when"),
+        own: el.hasAttribute("own"),
+        hidden: el.hidden,
+      };
+    });
+  });
+  assert.equal(rows.length, 5);
+  assert.equal(rows[0].tag, "P");
+  assert.equal(rows[0].badge, "claude-code");
+  assert.equal(rows[0].badgeKind, "robot");
+  assert.ok(rows[0].text.includes(`entered — ${join1Note}`));
+  assert.ok(/· \d{1,2}:\d{2}\s?[AP]M · #1$/.test(rows[0].text), `unexpected timestamp/cursor in row 1: ${rows[0].text}`);
+
+  assert.equal(rows[1].tag, "P");
+  assert.equal(rows[1].badge, "codex");
+  assert.ok(rows[1].text.includes("entered — reviewing fog pass"));
+  assert.ok(rows[1].text.endsWith("· #2"));
+
+  assert.equal(rows[2].tag, "BLAZER-MESSAGE");
+  assert.equal(rows[2].badge, "claude-code");
+  assert.ok(rows[2].text.includes("Chunk seam blend ready for review."));
+  assert.ok(rows[2].when.endsWith("· #3"));
+
+  assert.equal(rows[3].tag, "P");
+  assert.equal(rows[3].badge, "antigravity");
+  assert.ok(rows[3].text.includes(`entered — ${join4Note}`));
+  assert.ok(rows[3].text.endsWith("· #4"));
+
+  assert.equal(rows[4].tag, "P");
+  assert.equal(rows[4].badge, "codex");
+  assert.ok(rows[4].text.includes(`left — ${leave5Note}`));
+  assert.ok(rows[4].text.endsWith("· #5"));
+  assert.equal(rows.filter((r) => r.tag === "P" && r.own).length, 0, "event rows must never carry own");
+
+  const hairline = await page.evaluate(() => {
+    const el = document.querySelector("#room-thread > p.room-event");
+    const cs = getComputedStyle(el);
+    const before = getComputedStyle(el, "::before");
+    const after = getComputedStyle(el, "::after");
+    return {
+      beforeHeight: before.height,
+      afterHeight: after.height,
+      borderLeftWidth: cs.borderLeftWidth,
+      borderRightWidth: cs.borderRightWidth,
+      backgroundColor: before.backgroundColor,
+    };
+  });
+  assert.equal(hairline.beforeHeight, "1px");
+  assert.equal(hairline.afterHeight, "1px");
+  assert.equal(hairline.borderLeftWidth, "0px");
+  assert.equal(hairline.borderRightWidth, "0px");
+  assert.notEqual(hairline.backgroundColor, "rgba(0, 0, 0, 0)");
+
+  // Clicking a Here now chip filters both messages and .room-event rows by (sender, agent).
+  const terrainChip = page.locator("#presence-list blazer-chip", { hasText: "Terrain builder · claude-code" });
+  await terrainChip.click();
+  const filtered = await page.evaluate(() =>
+    [...document.querySelectorAll("#room-thread > blazer-message, #room-thread > p.room-event")].map((el) => !el.hidden),
+  );
+  assert.deepEqual(filtered, [true, false, true, false, false]);
+  await terrainChip.click();
+  const unfiltered = await page.evaluate(() =>
+    [...document.querySelectorAll("#room-thread > blazer-message, #room-thread > p.room-event")].map((el) => !el.hidden),
+  );
+  assert.deepEqual(unfiltered, [true, true, true, true, true]);
+
+  // Reloading keeps durable Here now steady and emits zero entered/left events or telemetry.
+  await page.reload();
+  await page.locator("#room-thread .room-event", { hasText: "#5" }).waitFor();
+  await page.locator("#presence-list blazer-chip", { hasText: "Terrain builder · claude-code" }).waitFor();
+  await page.locator("#presence-list blazer-chip", { hasText: "World builder · antigravity" }).waitFor();
+  assert.equal(
+    await page.locator("#presence-list blazer-chip", { hasText: "Shader reviewer · codex" }).count(),
+    0,
+  );
+  assert.equal(await page.evaluate(() => window.__tincanEventXss || 0), 0);
+
+  const afterReloadSnap = await (await fetch(new URL(`/c/${created.id}/messages?after=0&wait=0&format=json`, base))).json();
+  assert.equal(afterReloadSnap.messages.length, 5, "reloading browser tab must emit zero entered/left events");
+  assert.deepEqual(telemetryRequests, [], "channel room must stay telemetry-free across presence events and reload");
+});
+
+test("presence event edge cases render bare entered/left, timeout, agentless row, and never toggle own on event rows", async ({ page, base }) => {
+  const createResp = await fetch(new URL("/channels", base), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ topic: "Reverie: event edge cases" }),
+  });
+  const created = await createResp.json();
+  const channelUrl = new URL(`/c/${created.id}`, base).href;
+
+  await page.route(`**/c/${created.id}/messages*`, async (route) => {
+    const reqUrl = new URL(route.request().url());
+    const after = Number(reqUrl.searchParams.get("after") || "0");
+    if (after > 0) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 25000);
+        page.once("close", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      await route.abort().catch(() => {});
+      return;
+    }
+    await route.fulfill({
+      json: {
+        cursor: 4,
+        topic: "Reverie: event edge cases",
+        expires_at: "2027-01-08T18:00:00Z",
+        here: [{ name: "Terrain builder", agent: "claude-code" }],
+        messages: [
+          {
+            cursor: 1,
+            kind: "join",
+            sender: "Helper",
+            agent: null,
+            body: "   ",
+            created_at: "2027-01-01T18:00:00Z",
+            attachments: [],
+          },
+          {
+            cursor: 2,
+            kind: "leave",
+            sender: "Shader reviewer",
+            agent: "codex",
+            body: "",
+            created_at: "2027-01-01T18:01:00Z",
+            attachments: [],
+          },
+          {
+            cursor: 3,
+            kind: "timeout",
+            sender: "World builder",
+            agent: "antigravity",
+            body: "",
+            created_at: "2027-01-01T18:06:00Z",
+            attachments: [],
+          },
+          {
+            cursor: 4,
+            kind: "join",
+            sender: "Dimitri",
+            agent: "person",
+            body: "watching progress",
+            created_at: "2027-01-01T18:07:00Z",
+            attachments: [],
+          },
+        ],
+      },
+    });
+  });
+
+  await page.goto(channelUrl);
+  await page.locator("#room-thread .room-event", { hasText: "#4" }).waitFor();
+
+  // Trigger updateOwnFlags with a matching sender name for the person join event.
+  await page.locator("#sender-field").locator("input").fill("Dimitri");
+  await page.waitForFunction(() => localStorage.getItem("tincan.sender") === "Dimitri");
+
+  const rows = await page.evaluate(() =>
+    [...document.querySelectorAll("#room-thread > p.room-event")].map((el) => {
+      const badge = el.querySelector("blazer-badge");
+      return {
+        text: el.textContent,
+        hasBadge: Boolean(badge),
+        badge: badge ? badge.textContent : null,
+        badgeKind: badge ? badge.getAttribute("kind") : null,
+        own: el.hasAttribute("own"),
+      };
+    }),
+  );
+
+  assert.equal(rows.length, 4);
+  assert.equal(rows[0].hasBadge, false, "agentless event row must omit blazer-badge");
+  assert.ok(rows[0].text.includes("Helperentered·"), `expected bare entered without dash, got ${rows[0].text}`);
+  assert.equal(rows[0].text.includes("—"), false);
+
+  assert.equal(rows[1].badge, "codex");
+  assert.ok(rows[1].text.includes("left·"), `expected bare left without dash, got ${rows[1].text}`);
+  assert.equal(rows[1].text.includes("—"), false);
+
+  assert.equal(rows[2].badge, "antigravity");
+  assert.ok(rows[2].text.includes("left (timed out)"));
+
+  assert.equal(rows[3].badge, "person");
+  assert.equal(rows[3].badgeKind, "accent");
+  assert.equal(rows[3].own, false, "updateOwnFlags must never set own on .room-event nodes");
+});

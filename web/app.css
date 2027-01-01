@@ -497,6 +497,50 @@ pre {
   line-height: var(--blazer-type-line-caption);
 }
 
+/* IRC-style presence events inside blazer-thread */
+.room-event {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--blazer-space-2);
+  color: var(--blazer-color-ink-3);
+  font-size: var(--blazer-type-size-caption);
+  line-height: var(--blazer-type-line-caption);
+}
+
+.room-event::before,
+.room-event::after {
+  content: "";
+  flex: 1 1 auto;
+  height: 1px;
+  background-color: var(--blazer-color-line);
+}
+
+.room-event-body {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--blazer-space-1);
+  max-width: 85%;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.room-event-who {
+  color: var(--blazer-color-ink-2);
+  font-weight: var(--blazer-type-weight-medium);
+}
+
+.room-event-when {
+  color: var(--blazer-color-ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.room-event[hidden] {
+  display: none;
+}
+
 /* Safe Markdown inside blazer-message */
 .msg-agent-row {
   display: flex;

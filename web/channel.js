@@ -319,6 +319,18 @@ function renderHere(here) {
   }
 }
 
+function messageKind(msg) {
+  const kind = msg && typeof msg.kind === "string" ? msg.kind : "message";
+  if (kind === "join" || kind === "leave" || kind === "timeout") {
+    return kind;
+  }
+  return "message";
+}
+
+function normalizeEventNote(raw) {
+  return String(raw || "").replace(/[\r\n]+/g, " ").trim();
+}
+
 function applyFilterVisibility() {
   for (const [msgCursor, node] of renderedMessageNodes.entries()) {
     if (!activeFilterKey) {
@@ -326,7 +338,8 @@ function applyFilterVisibility() {
       continue;
     }
     const msg = messagesByCursor.get(msgCursor);
-    const key = msg ? participantKey(msg.sender || "", msg.agent || null) : "";
+    const agent = msg && typeof msg.agent === "string" && msg.agent.trim() ? msg.agent.trim() : null;
+    const key = msg ? participantKey(msg.sender || "", agent) : "";
     node.hidden = key !== activeFilterKey;
   }
 }
@@ -334,6 +347,9 @@ function applyFilterVisibility() {
 function updateOwnFlags() {
   const me = currentSender();
   for (const [msgCursor, node] of renderedMessageNodes.entries()) {
+    if (node.tagName !== "BLAZER-MESSAGE") {
+      continue;
+    }
     const msg = messagesByCursor.get(msgCursor);
     const isOwn = Boolean(msg && me && msg.agent === "person" && msg.sender === me);
     node.toggleAttribute("own", isOwn);
@@ -737,6 +753,62 @@ function buildMessageElement(msg) {
   return el;
 }
 
+function buildEventElement(msg, kind) {
+  const el = document.createElement("p");
+  el.className = "room-event";
+
+  const body = document.createElement("span");
+  body.className = "room-event-body";
+
+  const sender = typeof msg.sender === "string" && msg.sender ? msg.sender : "anonymous";
+  const agent = typeof msg.agent === "string" && msg.agent.trim() ? msg.agent.trim() : null;
+
+  const who = document.createElement("span");
+  who.className = "room-event-who";
+  who.textContent = sender;
+  body.append(who);
+
+  if (agent) {
+    const badge = document.createElement("blazer-badge");
+    badge.setAttribute("kind", agent === "person" ? "accent" : "robot");
+    badge.textContent = agent;
+    body.append(badge);
+  }
+
+  const note = normalizeEventNote(msg.body);
+  const action = document.createElement("span");
+  if (kind === "join") {
+    action.textContent = note ? `entered — ${note}` : "entered";
+  } else if (kind === "leave") {
+    action.textContent = note ? `left — ${note}` : "left";
+  } else {
+    action.textContent = "left (timed out)";
+  }
+  body.append(action);
+
+  const timeText = formatTime12h(msg.created_at);
+  const whenParts = [];
+  if (timeText) {
+    whenParts.push(timeText);
+  }
+  whenParts.push(`#${msg.cursor}`);
+  const when = document.createElement("span");
+  when.className = "room-event-when";
+  when.textContent = `· ${whenParts.join(" · ")}`;
+  body.append(when);
+
+  el.append(body);
+  return el;
+}
+
+function buildThreadItem(msg) {
+  const kind = messageKind(msg);
+  if (kind !== "message") {
+    return buildEventElement(msg, kind);
+  }
+  return buildMessageElement(msg);
+}
+
 function syncRoomMode() {
   if (stopped) {
     return;
@@ -766,11 +838,11 @@ function upsertMessages(list) {
     return;
   }
 
-  // Append newly arrived messages in monotonic cursor order.
+  // Append newly arrived messages and presence events in monotonic cursor order.
   added.sort((a, b) => a - b);
   for (const c of added) {
     const msg = messagesByCursor.get(c);
-    const node = buildMessageElement(msg);
+    const node = buildThreadItem(msg);
     renderedMessageNodes.set(c, node);
     const nextCursor = [...renderedMessageNodes.keys()]
       .filter((k) => k > c)
@@ -1017,6 +1089,7 @@ async function sendMessage(words) {
     // Do not advance `cursor` here so concurrent peer messages before `data.cursor` are still fetched.
     const msg = {
       cursor: data.cursor,
+      kind: data.kind || "message",
       sender: data.sender || sender,
       agent: data.agent || "person",
       body: words,

@@ -405,35 +405,16 @@ fn json_response<T: Serialize>(
 }
 
 fn store_error_response(err: StoreError, origin: &str) -> Response<Body> {
-    match err {
-        StoreError::Said(400, msg) => {
-            markdown_error(StatusCode::BAD_REQUEST, "Bad request.", Some(&msg), origin, None)
-        }
-        StoreError::Said(404, _) => markdown_error(
-            StatusCode::NOT_FOUND,
-            "Channel not found.",
-            None,
-            origin,
-            None,
-        ),
-        StoreError::Said(413, msg) => markdown_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Message exceeds the 64 KB limit.",
-            Some(&msg),
-            origin,
-            None,
-        ),
-        other => {
-            telemetry::error(&other);
-            markdown_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Tin Can could not reach its channel store.",
-                None,
-                origin,
-                Some(3),
-            )
-        }
-    }
+    // Handler-level validation runs before calling `Store`, so any error returned here is an
+    // upstream store/auth failure that must be logged rather than echoed to callers as a 400.
+    telemetry::error(&err);
+    markdown_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Tin Can could not reach its channel store.",
+        None,
+        origin,
+        Some(3),
+    )
 }
 
 #[derive(Serialize)]

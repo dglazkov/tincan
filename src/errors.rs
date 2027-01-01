@@ -203,6 +203,12 @@ pub fn markdown_error(
         .body(Body::from(body))
         .expect("markdown recovery response");
     apply_security_headers(resp.headers_mut());
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        // Early 413 responses skip draining oversized bodies; close HTTP/1.1 keep-alive so clients
+        // never reuse a socket with unread bytes in flight.
+        resp.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
     if let Some(secs) = retry_after {
         resp.headers_mut()
             .insert(header::RETRY_AFTER, HeaderValue::from(secs));

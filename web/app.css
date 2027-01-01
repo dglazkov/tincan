@@ -43,7 +43,8 @@ pre {
 }
 
 .room-page .app-toast {
-  inset-block-end: var(--blazer-space-8);
+  inset-block-end: calc(var(--composer-height, 0px) + var(--blazer-space-4));
+  max-width: calc(100% - 2 * var(--blazer-space-4));
 }
 
 /* Home page */
@@ -528,6 +529,7 @@ blazer-popover[hidden] {
 
 .pending-attachments {
   display: flex;
+  max-width: 100%;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--blazer-space-2);

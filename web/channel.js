@@ -1377,7 +1377,8 @@ function renderPendingAttachments() {
   pendingAttachmentsEl.replaceChildren();
   for (const att of pendingAttachments) {
     const chip = document.createElement("blazer-chip");
-    chip.textContent = `${att.filename} ×`;
+    // Keep the remove hint visible when the chip truncates a long name.
+    chip.textContent = `× ${att.filename}`;
     chip.setAttribute("aria-label", `Remove attachment ${att.filename}`);
     chip.addEventListener("click", () => {
       pendingAttachments = pendingAttachments.filter((item) => item.id !== att.id);
@@ -1654,6 +1655,17 @@ async function submitFeedback() {
   }
 }
 
+// The composer grows with wrapped attachments, draft lines and inline send errors.
+async function positionRoomToast() {
+  await customElements.whenDefined("blazer-thread");
+  await threadEl.updateComplete;
+  const composer = threadEl.shadowRoot.querySelector('[part="composer"]');
+  const observer = new ResizeObserver(([entry]) => {
+    toastEl.style.setProperty("--composer-height", `${entry.borderBoxSize[0].blockSize}px`);
+  });
+  observer.observe(composer, { box: "border-box" });
+}
+
 function wireEvents() {
   inviteUrlEl.textContent = channelUrl;
   senderField.value = readSavedSender();
@@ -1781,6 +1793,7 @@ function wireEvents() {
 if (!VALID_CHANNEL_ID.test(channelId)) {
   showFatalState(404);
 } else {
+  positionRoomToast();
   wireEvents();
   pollLoop();
 }

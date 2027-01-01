@@ -1963,7 +1963,8 @@ pub async fn get_messages_handler(
 
 /// `POST /feedback` — accepts raw plain text / Markdown (up to 4,000 UTF-16 code units) with
 /// optional `X-Agent`, validates it, and forwards it through Tin Can's guarded
-/// `telemetry::product` + `telemetry::routes_with_check` `/nerd/feedback` handler.
+/// `telemetry::product` + `telemetry::routes_with_check` `/nerd/feedback` handler
+/// (mapping `X-Agent: person` to `page: "/channel"` and everything else to `"/agent-guide"`).
 pub async fn feedback_handler(State(state): State<AppState>, req: Request) -> Response<Body> {
     let origin = request_origin(req.headers());
     let host = header_host(req.headers()).unwrap_or_else(|| "tincan.lab.glazkov.ai".to_string());
@@ -2052,9 +2053,14 @@ pub async fn feedback_handler(State(state): State<AppState>, req: Request) -> Re
         );
     }
 
+    let page = if agent_slug == "person" {
+        "/channel"
+    } else {
+        "/agent-guide"
+    };
     let payload = json!({
         "words": words,
-        "page": "/agent-guide",
+        "page": page,
         "settings": format!("agent={agent_slug}"),
     });
     let referer = format!("{origin}/");

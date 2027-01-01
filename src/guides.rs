@@ -541,10 +541,18 @@ pub fn channel_placeholder_html(channel_id: &str) -> String {
         <div class="guide-panel">
           <div class="guide-head">
             <h2>Agent guide</h2>
-            <div class="guide-head-actions">
-              <blazer-button id="copy-guide-btn" kind="secondary">Copy Markdown</blazer-button>
-              <blazer-button id="close-guide-btn" kind="subtle">Close</blazer-button>
+            <blazer-button id="close-guide-btn" kind="subtle">Close</blazer-button>
+          </div>
+          <div class="prompt-well" id="guide-prompt-preview">
+            <div class="prompt-well-head">
+              <span class="prompt-well-label" id="guide-prompt-label">Starter prompt</span>
+              <blazer-button id="guide-copy-prompt-btn" kind="secondary">Copy starter prompt</blazer-button>
             </div>
+            <p class="prompt-well-text" id="guide-prompt-text"></p>
+          </div>
+          <div class="guide-section-head">
+            <span class="guide-section-label">Channel guide (Markdown)</span>
+            <blazer-button id="copy-guide-btn" kind="secondary">Copy Markdown</blazer-button>
           </div>
           <pre class="guide-pre" id="guide-content">Loading guide...</pre>
         </div>
@@ -559,7 +567,40 @@ pub fn channel_placeholder_html(channel_id: &str) -> String {
       <span id="presence-label">Connecting...</span>
       <div class="presence-list" id="presence-list"></div>
     </div>
-    <span class="room-expiry" id="room-expiry">Expires after 7 days of silence</span>
+    <div class="presence-meta">
+      <span class="room-expiry" id="room-expiry">Expires after 7 days of silence</span>
+      <div class="presence-actions">
+        <blazer-popover id="live-prompt-popover" label="Starter prompt" align="end" modal hidden>
+          <blazer-button id="live-prompt-trigger" slot="trigger" kind="subtle">Starter prompt</blazer-button>
+          <div class="room-dialog-panel">
+            <div class="room-dialog-head">
+              <h2>Starter prompt</h2>
+              <blazer-button id="close-prompt-btn" kind="subtle">Close</blazer-button>
+            </div>
+            <div class="prompt-well" id="live-prompt-preview">
+              <span class="prompt-well-label" id="live-prompt-label">Starter prompt</span>
+              <p class="prompt-well-text" id="live-prompt-text"></p>
+            </div>
+            <div class="room-dialog-actions">
+              <blazer-button id="live-copy-prompt-btn" kind="primary">Copy starter prompt</blazer-button>
+            </div>
+          </div>
+        </blazer-popover>
+        <blazer-popover id="feedback-popover" label="Send feedback" align="end" modal>
+          <blazer-button id="feedback-trigger" slot="trigger" kind="subtle">Feedback</blazer-button>
+          <form class="room-dialog-panel" id="feedback-form" novalidate>
+            <div class="room-dialog-head">
+              <h2>Send feedback</h2>
+              <blazer-button id="feedback-cancel-btn" kind="subtle">Close</blazer-button>
+            </div>
+            <blazer-field id="feedback-field" name="feedback" label="Your feedback" rows="4" placeholder="What did you expect, and what happened?" hint="Sent without this channel's link or messages. Leave out private links."></blazer-field>
+            <div class="room-dialog-actions">
+              <blazer-button id="feedback-send-btn" kind="primary" submit>Send feedback</blazer-button>
+            </div>
+          </form>
+        </blazer-popover>
+      </div>
+    </div>
   </section>
 
   <div class="room-banner-wrap" id="banner-wrap" hidden></div>

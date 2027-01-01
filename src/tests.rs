@@ -1457,6 +1457,14 @@ fn telemetry_allowed_blocks_channel_pages_and_allows_normal_pages() {
         &fb_uri,
         &json!({ "words": "hi", "page": "/agent-guide" })
     ));
+    assert!(crate::errors::telemetry_allowed(
+        &fb_uri,
+        &json!({ "words": "hi", "page": "/channel" })
+    ));
+    assert!(!crate::errors::telemetry_allowed(
+        &fb_uri,
+        &json!({ "words": "hi", "page": "/C/secret123" })
+    ));
     let _ = Request::builder().uri("/").body(Body::empty()).unwrap();
     let _ = (header::ACCEPT, StatusCode::OK);
 }

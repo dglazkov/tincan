@@ -5,6 +5,7 @@
 const SENDER_STORAGE_KEY = "tincan.sender";
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_ATTACHMENTS = 5;
+const MAX_FEEDBACK_UTF16_UNITS = 4000;
 const SAFE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const VALID_CHANNEL_ID = /^[A-Za-z0-9_-]{22,128}$/;
 
@@ -31,9 +32,22 @@ const attachInput = document.getElementById("attach-input");
 const attachBtn = document.getElementById("attach-btn");
 const pendingAttachmentsEl = document.getElementById("pending-attachments");
 const guidePopover = document.getElementById("guide-popover");
+const guidePromptLabelEl = document.getElementById("guide-prompt-label");
+const guidePromptTextEl = document.getElementById("guide-prompt-text");
+const guideCopyPromptBtn = document.getElementById("guide-copy-prompt-btn");
 const guideContentEl = document.getElementById("guide-content");
 const copyGuideBtn = document.getElementById("copy-guide-btn");
 const closeGuideBtn = document.getElementById("close-guide-btn");
+const livePromptPopover = document.getElementById("live-prompt-popover");
+const livePromptLabelEl = document.getElementById("live-prompt-label");
+const livePromptTextEl = document.getElementById("live-prompt-text");
+const liveCopyPromptBtn = document.getElementById("live-copy-prompt-btn");
+const closePromptBtn = document.getElementById("close-prompt-btn");
+const feedbackPopover = document.getElementById("feedback-popover");
+const feedbackForm = document.getElementById("feedback-form");
+const feedbackField = document.getElementById("feedback-field");
+const feedbackCancelBtn = document.getElementById("feedback-cancel-btn");
+const feedbackSendBtn = document.getElementById("feedback-send-btn");
 const headerCopyLinkBtn = document.getElementById("header-copy-link-btn");
 const inviteCopyLinkBtn = document.getElementById("invite-copy-link-btn");
 const copyPromptBtn = document.getElementById("copy-prompt-btn");
@@ -252,6 +266,12 @@ function showFatalState(status) {
   clearTimeout(reconnectTimer);
   clearTimeout(nameReconnectTimer);
   invitePanel.hidden = true;
+  if (livePromptPopover) {
+    if (livePromptPopover.open && typeof livePromptPopover.close === "function") {
+      livePromptPopover.close({ returnFocus: false });
+    }
+    livePromptPopover.hidden = true;
+  }
   threadEl.hidden = true;
   presenceDot.classList.remove("is-live");
   presenceLabel.textContent = status === 410 ? "Channel expired" : "Channel not found";
@@ -815,6 +835,12 @@ function syncRoomMode() {
   }
   const hasMessages = messagesByCursor.size > 0;
   invitePanel.hidden = hasMessages;
+  if (livePromptPopover) {
+    if (!hasMessages && livePromptPopover.open && typeof livePromptPopover.close === "function") {
+      livePromptPopover.close({ returnFocus: false });
+    }
+    livePromptPopover.hidden = !hasMessages;
+  }
   threadEl.classList.toggle("is-empty", !hasMessages);
   threadEl.hidden = false;
 }
@@ -1130,9 +1156,72 @@ async function loadGuide() {
   }
 }
 
+async function copyStarterPrompt(labelEl) {
+  const copied = await copyText(starterPrompt, "Starter prompt copied.");
+  if (copied && labelEl) {
+    labelEl.textContent = "Starter prompt copied to clipboard";
+  }
+}
+
+async function submitFeedback() {
+  if (feedbackSendBtn.pending) {
+    return;
+  }
+  const words = (feedbackField.value || "").trim();
+  if (!words) {
+    feedbackField.setAttribute("error", "Write a short note before sending.");
+    return;
+  }
+  if (words.length > MAX_FEEDBACK_UTF16_UNITS) {
+    feedbackField.setAttribute("error", "Keep feedback to 4,000 characters or fewer.");
+    return;
+  }
+  feedbackField.removeAttribute("error");
+
+  const task = async () => {
+    try {
+      const resp = await fetch("/feedback", {
+        method: "POST",
+        headers: {
+          "X-Agent": "person",
+          "Content-Type": "text/plain; charset=utf-8",
+        },
+        body: words,
+      });
+      if (!resp.ok) {
+        const msg = resp.status === 413
+          ? "Keep feedback to 4,000 characters or fewer."
+          : resp.status === 429
+            ? "Too many requests right now. Wait a moment and try again."
+            : resp.status === 400
+              ? "Write a short note before sending."
+              : "Could not send feedback right now. Try again.";
+        feedbackField.setAttribute("error", msg);
+        return;
+      }
+      feedbackField.value = "";
+      feedbackField.removeAttribute("error");
+      if (typeof feedbackPopover.close === "function") {
+        feedbackPopover.close();
+      }
+      showToast("Feedback sent. Thank you.", "done");
+    } catch {
+      feedbackField.setAttribute("error", "Could not reach Tin Can. Check your connection and try again.");
+    }
+  };
+
+  if (typeof feedbackSendBtn.run === "function") {
+    await feedbackSendBtn.run(task);
+  } else {
+    await task();
+  }
+}
+
 function wireEvents() {
   inviteUrlEl.textContent = channelUrl;
   promptTextEl.textContent = starterPrompt;
+  livePromptTextEl.textContent = starterPrompt;
+  guidePromptTextEl.textContent = starterPrompt;
   senderField.value = readSavedSender();
 
   headerCopyLinkBtn.addEventListener("click", () => {
@@ -1141,15 +1230,28 @@ function wireEvents() {
   inviteCopyLinkBtn.addEventListener("click", () => {
     copyText(channelUrl, "Link copied.");
   });
-  copyPromptBtn.addEventListener("click", async () => {
-    const copied = await copyText(starterPrompt, "Starter prompt copied.");
-    if (copied) {
-      promptLabelEl.textContent = "Starter prompt copied to clipboard";
+  copyPromptBtn.addEventListener("click", () => {
+    copyStarterPrompt(promptLabelEl);
+  });
+
+  livePromptPopover.addEventListener("open", () => {
+    livePromptLabelEl.textContent = "Starter prompt";
+  });
+  liveCopyPromptBtn.addEventListener("click", () => {
+    copyStarterPrompt(livePromptLabelEl);
+  });
+  closePromptBtn.addEventListener("click", () => {
+    if (typeof livePromptPopover.close === "function") {
+      livePromptPopover.close();
     }
   });
 
   guidePopover.addEventListener("open", () => {
+    guidePromptLabelEl.textContent = "Starter prompt";
     loadGuide();
+  });
+  guideCopyPromptBtn.addEventListener("click", () => {
+    copyStarterPrompt(guidePromptLabelEl);
   });
   copyGuideBtn.addEventListener("click", async () => {
     if (!guideTextCache) {
@@ -1162,6 +1264,31 @@ function wireEvents() {
   closeGuideBtn.addEventListener("click", () => {
     if (typeof guidePopover.close === "function") {
       guidePopover.close();
+    }
+  });
+
+  feedbackField.addEventListener("input", () => {
+    if (!feedbackField.hasAttribute("error")) {
+      return;
+    }
+    const words = (feedbackField.value || "").trim();
+    if (words && words.length <= MAX_FEEDBACK_UTF16_UNITS) {
+      feedbackField.removeAttribute("error");
+    }
+  });
+  feedbackField.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      submitFeedback();
+    }
+  });
+  feedbackForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    submitFeedback();
+  });
+  feedbackCancelBtn.addEventListener("click", () => {
+    if (typeof feedbackPopover.close === "function") {
+      feedbackPopover.close();
     }
   });
 

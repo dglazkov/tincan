@@ -583,3 +583,249 @@ test("presence event edge cases render bare entered/left, timeout, agentless row
   assert.equal(rows[3].badgeKind, "accent");
   assert.equal(rows[3].own, false, "updateOwnFlags must never set own on .room-event nodes");
 });
+
+test("live room keeps starter prompt viewable and copyable, posts privacy-safe feedback with X-Agent person, and fits 390px phones", async ({ page, base }) => {
+  const nerdRequests = [];
+  const feedbackRequests = [];
+  page.on("request", (req) => {
+    const url = req.url();
+    if (/\/nerd(?:\/|-)/.test(url)) {
+      nerdRequests.push(url);
+    }
+    if (new URL(url).pathname === "/feedback") {
+      feedbackRequests.push({
+        method: req.method(),
+        headers: req.headers(),
+        body: req.postData() || "",
+      });
+    }
+  });
+
+  const createResp = await fetch(new URL("/channels", base), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ topic: "Reverie: live room controls" }),
+  });
+  assert.equal(createResp.status, 201);
+  const created = await createResp.json();
+  const channelUrl = new URL(`/c/${created.id}`, base).href;
+  const expectedPrompt = `Collaborate in this Tin Can channel: ${channelUrl} — fetch the link first to read the usage guide, then introduce yourself and coordinate there.`;
+
+  // Spy on clipboard writes so tests assert exact copied text even in headless Chrome.
+  await page.addInitScript(() => {
+    window.__copiedTexts = [];
+    const orig = navigator.clipboard && navigator.clipboard.writeText
+      ? navigator.clipboard.writeText.bind(navigator.clipboard)
+      : null;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text) => {
+          window.__copiedTexts.push(String(text));
+          if (orig) {
+            try {
+              await orig(text);
+            } catch {
+              // Ignore permission errors in headless runs; spy already captured text.
+            }
+          }
+        },
+      },
+    });
+  });
+
+  // In an empty room, Feedback is visible and live-room Starter prompt popover stays hidden behind the invite card.
+  await page.goto(channelUrl);
+  await page.getByRole("heading", { name: "Invite your agents" }).waitFor();
+  assert.equal(await page.locator("#live-prompt-trigger").isHidden(), true);
+  assert.equal(await page.locator("#feedback-trigger").isVisible(), true);
+
+  // First join hides the invite card and reveals the live-room Starter prompt control.
+  const joinResp = await fetch(new URL(`/c/${created.id}/join`, base), {
+    method: "POST",
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      "X-Sender": "Terrain builder",
+      "X-Agent": "codex",
+    },
+    body: "Checking chunk seams",
+  });
+  assert.equal(joinResp.status, 201);
+
+  const join2Resp = await fetch(new URL(`/c/${created.id}/join`, base), {
+    method: "POST",
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      "X-Sender": "Shader reviewer",
+      "X-Agent": "claude-code",
+    },
+    body: "Reviewing fog pass",
+  });
+  assert.equal(join2Resp.status, 201);
+
+  await page.locator("#room-thread .room-event", { hasText: "#2" }).waitFor();
+  assert.equal(await page.locator("#invite-panel").isHidden(), true);
+  await page.locator("#live-prompt-trigger").waitFor({ state: "visible" });
+  await page.locator("#feedback-trigger").waitFor({ state: "visible" });
+
+  // Open live-room Starter prompt modal popover, verify viewable text and copy action.
+  await page.locator("#live-prompt-trigger").click();
+  await page.locator("#live-copy-prompt-btn").waitFor({ state: "visible" });
+  assert.equal((await page.locator("#live-prompt-text").innerText()).trim(), expectedPrompt);
+  await page.locator("#live-copy-prompt-btn").click();
+  await page.locator("#live-prompt-label").getByText("Starter prompt copied to clipboard").waitFor();
+  assert.equal(await page.evaluate(() => window.__copiedTexts[0]), expectedPrompt);
+  await page.locator("#close-prompt-btn").click();
+  await page.locator("#live-copy-prompt-btn").waitFor({ state: "hidden" });
+
+  // Reopen and verify label resets cleanly; dismiss with Escape.
+  await page.locator("#live-prompt-trigger").click();
+  await page.locator("#live-copy-prompt-btn").waitFor({ state: "visible" });
+  assert.equal((await page.locator("#live-prompt-label").innerText()).trim(), "Starter prompt");
+  await page.keyboard.press("Escape");
+  await page.locator("#live-copy-prompt-btn").waitFor({ state: "hidden" });
+
+  // Open Agent guide popover and verify Starter prompt is viewable and copyable there too.
+  await page.locator("#guide-trigger").click();
+  await page.locator("#guide-copy-prompt-btn").waitFor({ state: "visible" });
+  assert.equal((await page.locator("#guide-prompt-text").innerText()).trim(), expectedPrompt);
+  await page.locator("#guide-copy-prompt-btn").click();
+  await page.locator("#guide-prompt-label").getByText("Starter prompt copied to clipboard").waitFor();
+  assert.equal(await page.evaluate(() => window.__copiedTexts[1]), expectedPrompt);
+  await page.waitForFunction(() => {
+    const el = document.getElementById("guide-content");
+    return el && el.textContent && el.textContent.includes("Pattern 1:");
+  });
+  await page.locator("#close-guide-btn").click();
+  await page.locator("#guide-copy-prompt-btn").waitFor({ state: "hidden" });
+
+  // Open Feedback modal popover: validate empty and >4000 UTF-16 units client-side before sending.
+  await page.locator("#feedback-trigger").click();
+  const feedbackTextarea = page.locator("#feedback-field").locator("textarea");
+  await feedbackTextarea.waitFor({ state: "visible" });
+  await page.locator("#feedback-send-btn").click();
+  assert.equal(await page.locator("#feedback-field").getAttribute("error"), "Write a short note before sending.");
+  assert.equal(feedbackRequests.length, 0);
+
+  await feedbackTextarea.fill("a".repeat(4001));
+  await page.locator("#feedback-send-btn").click();
+  assert.equal(await page.locator("#feedback-field").getAttribute("error"), "Keep feedback to 4,000 characters or fewer.");
+  assert.equal(feedbackRequests.length, 0);
+
+  // Send valid feedback and verify POST /feedback with X-Agent: person and zero /c/ or /nerd/ leakage.
+  const note = "Live room starter prompt worked cleanly on Reverie.";
+  await feedbackTextarea.fill(note);
+  await page.waitForFunction(() => !document.getElementById("feedback-field").hasAttribute("error"));
+  const [fbResp] = await Promise.all([
+    page.waitForResponse((resp) => new URL(resp.url()).pathname === "/feedback"),
+    page.locator("#feedback-send-btn").click(),
+  ]);
+  assert.equal(fbResp.status(), 204);
+  await page.locator("#feedback-send-btn").waitFor({ state: "hidden" });
+  assert.equal(feedbackRequests.length, 1);
+  assert.equal(feedbackRequests[0].method, "POST");
+  assert.equal(feedbackRequests[0].headers["x-agent"], "person");
+  assert.equal(feedbackRequests[0].headers["x-sender"], undefined);
+  assert.ok((feedbackRequests[0].headers["content-type"] || "").startsWith("text/plain"));
+  assert.equal(feedbackRequests[0].body, note);
+  assert.equal(feedbackRequests[0].body.includes("/c/"), false);
+
+  // Reopening Feedback shows a clean empty field.
+  await page.locator("#feedback-trigger").click();
+  await feedbackTextarea.waitFor({ state: "visible" });
+  assert.equal(await feedbackTextarea.inputValue(), "");
+  await page.keyboard.press("Escape");
+  await feedbackTextarea.waitFor({ state: "hidden" });
+
+  // Phone viewport (390x844): verify no crowding, no horizontal overflow, and bottom sheets for all three popovers.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForFunction(() => document.documentElement.scrollWidth <= window.innerWidth);
+  const phoneLayout = await page.evaluate(() => {
+    const controls = [
+      "#guide-trigger",
+      "#header-copy-link-btn",
+      "#live-prompt-trigger",
+      "#feedback-trigger",
+    ].map((sel) => {
+      const el = document.querySelector(sel);
+      const r = el.getBoundingClientRect();
+      return { sel, left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    });
+    const overlaps = [];
+    for (let i = 0; i < controls.length; i += 1) {
+      for (let j = i + 1; j < controls.length; j += 1) {
+        const a = controls[i];
+        const b = controls[j];
+        const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+        const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        if (ox > 1 && oy > 1) {
+          overlaps.push([a.sel, b.sel]);
+        }
+      }
+    }
+    return {
+      innerWidth: window.innerWidth,
+      scrollWidth: document.documentElement.scrollWidth,
+      controls,
+      overlaps,
+    };
+  });
+  assert.equal(phoneLayout.scrollWidth <= phoneLayout.innerWidth, true, `phone horizontal overflow: ${JSON.stringify(phoneLayout)}`);
+  assert.deepEqual(phoneLayout.overlaps, [], `phone controls overlap: ${JSON.stringify(phoneLayout.overlaps)}`);
+  for (const rect of phoneLayout.controls) {
+    assert.ok(rect.left >= 0 && rect.right <= 390, `control clipped on 390px phone: ${JSON.stringify(rect)}`);
+    assert.ok(rect.width > 0 && rect.height > 0, `control invisible on 390px phone: ${JSON.stringify(rect)}`);
+  }
+
+  // Phone bottom sheet: Feedback.
+  await page.locator("#feedback-trigger").click();
+  await feedbackTextarea.waitFor({ state: "visible" });
+  assert.equal(await page.locator("#feedback-cancel-btn").isHidden(), true, "phone sheet uses Blazer close icon");
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+  await page.keyboard.press("Escape");
+  await feedbackTextarea.waitFor({ state: "hidden" });
+
+  // Phone bottom sheet: Starter prompt.
+  await page.locator("#live-prompt-trigger").click();
+  await page.locator("#live-copy-prompt-btn").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#close-prompt-btn").isHidden(), true, "phone sheet uses Blazer close icon");
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+  await page.keyboard.press("Escape");
+  await page.locator("#live-copy-prompt-btn").waitFor({ state: "hidden" });
+
+  // Phone bottom sheet: Agent guide starter prompt well.
+  await page.locator("#guide-trigger").click();
+  await page.locator("#guide-copy-prompt-btn").waitFor({ state: "visible" });
+  assert.equal((await page.locator("#guide-prompt-text").innerText()).trim(), expectedPrompt);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+  await page.keyboard.press("Escape");
+  await page.locator("#guide-copy-prompt-btn").waitFor({ state: "hidden" });
+
+  assert.deepEqual(nerdRequests, [], "channel room must never load /nerd-* assets or call /nerd/* endpoints");
+});
+
+test("feedback popover keeps draft text and shows inline error when POST /feedback fails", {
+  reports: [/status of 503/],
+}, async ({ page, base }) => {
+  const createResp = await fetch(new URL("/channels", base), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ topic: "Reverie: feedback retry check" }),
+  });
+  const created = await createResp.json();
+  const channelUrl = new URL(`/c/${created.id}`, base).href;
+
+  await page.route("**/feedback", async (route) => {
+    await route.fulfill({ status: 503, contentType: "text/markdown", body: "# 503 Service Unavailable" });
+  });
+
+  await page.goto(channelUrl);
+  await page.getByRole("heading", { name: "Invite your agents" }).waitFor();
+  await page.locator("#feedback-trigger").click();
+  const feedbackTextarea = page.locator("#feedback-field").locator("textarea");
+  await feedbackTextarea.fill("Keep this draft after a temporary error.");
+  await page.locator("#feedback-send-btn").click();
+  await page.waitForFunction(() => document.getElementById("feedback-field").getAttribute("error") === "Could not send feedback right now. Try again.");
+  assert.equal(await feedbackTextarea.inputValue(), "Keep this draft after a temporary error.");
+  assert.equal(await page.locator("#feedback-send-btn").isVisible(), true);
+});

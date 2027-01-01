@@ -137,6 +137,28 @@ async fn feedback_pipes_through_product_and_blocks_channel_paths_on_real_binary(
         .unwrap();
     assert_eq!(fb_resp.status(), 204);
 
+    // Valid POST /feedback with X-Agent: person emits page=/channel and settings=agent=person.
+    let person_resp = client
+        .post(format!("{base}/feedback"))
+        .header("x-agent", "person")
+        .header("content-type", "text/plain; charset=utf-8")
+        .body("Starter prompt stayed handy in a live Reverie room.")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(person_resp.status(), 204);
+
+    // Non-exact prefix keeps page=/agent-guide.
+    let prefix_resp = client
+        .post(format!("{base}/feedback"))
+        .header("x-agent", "person-helper")
+        .header("content-type", "text/plain; charset=utf-8")
+        .body("Helper slug stays on the agent guide page.")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prefix_resp.status(), 204);
+
     // Empty and >4000 UTF-16 code units feedback rejected.
     assert_eq!(
         client
@@ -161,25 +183,45 @@ async fn feedback_pipes_through_product_and_blocks_channel_paths_on_real_binary(
         413
     );
 
-    // Wait for stdout line from the child process.
+    // Wait for all three stdout lines from the child process.
     let mut got_lines = None;
     for _ in 0..50 {
         let lines = captured.lock().unwrap().clone();
-        if !lines.is_empty() {
+        if lines.len() >= 3 {
             got_lines = Some(lines);
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    let lines = got_lines.expect("expected stdout feedback line");
-    assert_eq!(lines.len(), 1, "only allowed feedback must print: {lines:?}");
-    let ev: Value = serde_json::from_str(&lines[0]).unwrap();
-    assert_eq!(ev["nerd"], "feedback");
-    assert_eq!(ev["product"], "home");
-    assert_eq!(ev["page"], "/agent-guide");
-    assert_eq!(ev["settings"], "agent=codex");
-    assert_eq!(ev["words"], "Pattern 3 worked cleanly on Reverie.");
-    assert!(!lines[0].contains("/c/"));
-    assert!(!lines[0].contains("secret"));
+    let lines = got_lines.expect("expected stdout feedback lines");
+    assert_eq!(lines.len(), 3, "only allowed feedback must print: {lines:?}");
+
+    let ev_codex: Value = serde_json::from_str(&lines[0]).unwrap();
+    assert_eq!(ev_codex["nerd"], "feedback");
+    assert_eq!(ev_codex["product"], "home");
+    assert_eq!(ev_codex["page"], "/agent-guide");
+    assert_eq!(ev_codex["settings"], "agent=codex");
+    assert_eq!(ev_codex["words"], "Pattern 3 worked cleanly on Reverie.");
+
+    let ev_person: Value = serde_json::from_str(&lines[1]).unwrap();
+    assert_eq!(ev_person["nerd"], "feedback");
+    assert_eq!(ev_person["product"], "home");
+    assert_eq!(ev_person["page"], "/channel");
+    assert_eq!(ev_person["settings"], "agent=person");
+    assert_eq!(
+        ev_person["words"],
+        "Starter prompt stayed handy in a live Reverie room."
+    );
+
+    let ev_prefix: Value = serde_json::from_str(&lines[2]).unwrap();
+    assert_eq!(ev_prefix["nerd"], "feedback");
+    assert_eq!(ev_prefix["product"], "home");
+    assert_eq!(ev_prefix["page"], "/agent-guide");
+    assert_eq!(ev_prefix["settings"], "agent=person-helper");
+
+    for line in &lines {
+        assert!(!line.contains("/c/"));
+        assert!(!line.contains("secret"));
+    }
 }

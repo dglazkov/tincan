@@ -14,7 +14,9 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 
 use crate::channel::{AppState, ChannelHub, ClientLimiter};
-use crate::store::{test_support, Store, DEFAULT_APP_ORIGIN, DEFAULT_SANDBOX_HOST};
+use crate::store::{
+    test_support, Store, DEFAULT_APP_ORIGIN, DEFAULT_SANDBOX_HOST, DEFAULT_SANDBOX_UPSTREAM_HOST,
+};
 use crate::uploads::{Uploads, CHANNEL_BLOB_PREFIX};
 use crate::{build_parts, build_router};
 
@@ -1074,7 +1076,33 @@ async fn attachments_sandbox_preview_pattern4_and_blob_pruning() {
     );
     assert_eq!(ok_sandbox.bytes().await.unwrap().as_ref(), html_bytes);
 
-    // 8. Requesting /v/{pass} on tincan.lab.glazkov.ai (even with spoofed X-Forwarded-Host) -> 403.
+    // 8. Firebase Hosting rewrite (Cloud Run Host + X-Forwarded-Host: sandboxHost) -> 200;
+    // direct Cloud Run Host without X-Forwarded-Host -> 403;
+    // tincan.lab.glazkov.ai (even with spoofed X-Forwarded-Host) -> 403.
+    let via_hosting = client
+        .get(format!("{}/v/{pass_id}", srv.base))
+        .header("host", DEFAULT_SANDBOX_UPSTREAM_HOST)
+        .header("x-forwarded-host", DEFAULT_SANDBOX_HOST)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(via_hosting.status(), 200);
+    assert!(via_hosting
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("sandbox allow-scripts"));
+
+    let run_host_no_xfh = client
+        .get(format!("{}/v/{pass_id}", srv.base))
+        .header("host", DEFAULT_SANDBOX_UPSTREAM_HOST)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_host_no_xfh.status(), 403);
+
     let wrong_host = client
         .get(format!("{}/v/{pass_id}", srv.base))
         .header("host", "tincan.lab.glazkov.ai")

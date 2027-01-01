@@ -10,8 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use store::{
-    new_sandbox_pass_name, Document, Error, Firestore, ListOptions, Precondition, Query,
-    SandboxConfig, Storage, TokenSource, WriteOp, WriteOptions,
+    new_sandbox_pass_name, Document, Error, Firestore, ForwardedHostTrust, ListOptions,
+    Precondition, Query, SandboxConfig, Storage, TokenSource, WriteOp, WriteOptions,
 };
 
 use crate::uploads::Uploads;
@@ -33,6 +33,11 @@ pub const DEFAULT_SANDBOX_HOST: &str = "tincan-c26f9d-content.web.app";
 
 /// Default Tin Can app origin allowed to frame sandboxed previews.
 pub const DEFAULT_APP_ORIGIN: &str = "https://tincan.lab.glazkov.ai";
+
+/// Cloud Run service host that Firebase Hosting `/v/**` rewrites to (verified live on
+/// `tincan-00005-2qx`). Never include `tincan.lab.glazkov.ai` so main-origin `/v/{pass}`
+/// requests always return `403` even with a spoofed `X-Forwarded-Host`.
+pub const DEFAULT_SANDBOX_UPSTREAM_HOST: &str = "tincan-c3tp5b5biq-uc.a.run.app";
 
 /// Default project ID used when talking to a local emulator without explicit project env vars.
 const DEFAULT_PROJECT_ID: &str = "tincan-c26f9d";
@@ -1549,7 +1554,10 @@ fn sandbox_router_with_prefix(
     storage: Arc<Storage>,
     blob_prefix: &str,
 ) -> server::Router {
-    let mut cfg = SandboxConfig::new(sandbox_host, app_origins, firestore, storage);
+    let mut cfg = SandboxConfig::new(sandbox_host, app_origins, firestore, storage)
+        .with_forwarded_host_trust(ForwardedHostTrust::TrustedUpstreamHosts(vec![
+            DEFAULT_SANDBOX_UPSTREAM_HOST.to_string(),
+        ]));
     cfg.blob_prefix = blob_prefix.to_string();
     store::sandbox_router(cfg)
 }

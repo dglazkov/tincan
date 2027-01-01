@@ -633,6 +633,18 @@ fn next_expiry_wait(
     }
 }
 
+async fn refresh_channel_snapshot(
+    state: &AppState,
+    channel: ChannelRecord,
+    origin: &str,
+) -> Result<ChannelRecord, Response<Body>> {
+    match state.store.get_channel(&channel.id).await {
+        Ok(Some(fresh)) => maybe_reap_expired(state, fresh, origin).await,
+        Ok(None) => Ok(channel),
+        Err(err) => Err(store_error_response(err, origin)),
+    }
+}
+
 async fn maybe_reap_expired(
     state: &AppState,
     mut channel: ChannelRecord,
@@ -1935,7 +1947,9 @@ pub async fn get_messages_handler(
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(params.wait_secs);
     let mut cursor = params.after;
+    let mut max_fetched_cursor: i64 = 0;
     let mut stalled_expiry_ms: Option<i64> = None;
+    let mut needs_channel_refresh = false;
     let visible: Vec<MessageRecord>;
 
     loop {
@@ -1954,6 +1968,7 @@ pub async fn get_messages_handler(
         };
         if let Some(last) = fetched.last() {
             cursor = cursor.max(last.cursor);
+            max_fetched_cursor = max_fetched_cursor.max(last.cursor);
         }
         let filtered: Vec<MessageRecord> = if params.exclude_self {
             fetched
@@ -1972,6 +1987,14 @@ pub async fn get_messages_handler(
             break;
         }
 
+        if needs_channel_refresh || channel.next_cursor < max_fetched_cursor {
+            needs_channel_refresh = false;
+            channel = match refresh_channel_snapshot(&state, channel, &origin).await {
+                Ok(ch) => ch,
+                Err(resp) => return resp,
+            };
+        }
+
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let active_waiters = state.hub.active_waiter_keys(&channel.id);
         let now_ms = system_time_to_ms(state.now());
@@ -1988,16 +2011,9 @@ pub async fn get_messages_handler(
         tokio::select! {
             _ = notified => {
                 stalled_expiry_ms = None;
-                match state.store.get_channel(&channel.id).await {
-                    Ok(Some(fresh)) => {
-                        channel = match maybe_reap_expired(&state, fresh, &origin).await {
-                            Ok(ch) => ch,
-                            Err(resp) => return resp,
-                        };
-                    }
-                    Ok(None) => {}
-                    Err(err) => return store_error_response(err, &origin),
-                }
+                // Defer get_channel until after the next list_messages_after so `here` cannot
+                // trail behind messages that committed between the two reads.
+                needs_channel_refresh = true;
             }
             _ = tokio::time::sleep(sleep_dur) => {
                 if let Some(expiry_ms) = woke_for_expiry {
@@ -2037,6 +2053,7 @@ pub async fn get_messages_handler(
                 };
                 if let Some(last) = last_check.last() {
                     cursor = cursor.max(last.cursor);
+                    max_fetched_cursor = max_fetched_cursor.max(last.cursor);
                 }
                 visible = if params.exclude_self {
                     last_check
@@ -2049,6 +2066,15 @@ pub async fn get_messages_handler(
                 break;
             }
         }
+    }
+
+    // Refresh `channel` whenever returned messages advanced past our snapshot so `here`
+    // reflects every join, leave, or timeout committed atomically with those messages.
+    if channel.next_cursor < max_fetched_cursor {
+        channel = match refresh_channel_snapshot(&state, channel, &origin).await {
+            Ok(ch) => ch,
+            Err(resp) => return resp,
+        };
     }
 
     if params.wait_secs > 0 {

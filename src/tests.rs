@@ -4848,3 +4848,303 @@ async fn root_and_llms_negotiate_brotli_and_gzip_within_wire_budget() {
     assert_eq!(llms_br.headers().get("vary").unwrap(), "Accept-Encoding");
     assert_eq!(decode_br(&llms_br.bytes().await.unwrap()), expected_local_md);
 }
+
+struct RunQueryGate {
+    hit_tx: tokio::sync::oneshot::Sender<()>,
+    release_rx: tokio::sync::oneshot::Receiver<()>,
+}
+
+async fn start_firestore_run_query_proxy(
+    upstream_host: String,
+) -> (
+    TestServer,
+    Arc<Mutex<Option<RunQueryGate>>>,
+    Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>>>,
+) {
+    let gate: Arc<Mutex<Option<RunQueryGate>>> = Arc::new(Mutex::new(None));
+    let completed: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>>> =
+        Arc::new(Mutex::new(None));
+    let client = reqwest::Client::new();
+    let gate_clone = gate.clone();
+    let completed_clone = completed.clone();
+    let router = Router::new().fallback(axum::routing::any(move |req: Request<Body>| {
+        let upstream_host = upstream_host.clone();
+        let client = client.clone();
+        let gate = gate_clone.clone();
+        let completed = completed_clone.clone();
+        async move {
+            let method = req.method().clone();
+            let path_and_query = req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str().to_string())
+                .unwrap_or_else(|| "/".to_string());
+            let is_run_query = req.uri().path().ends_with(":runQuery");
+            let headers = req.headers().clone();
+            let body = axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024)
+                .await
+                .expect("read proxy request body");
+
+            if is_run_query {
+                let maybe_gate = gate.lock().unwrap().take();
+                if let Some(g) = maybe_gate {
+                    let _ = g.hit_tx.send(());
+                    let _ = g.release_rx.await;
+                }
+            }
+
+            let url = format!("http://{upstream_host}{path_and_query}");
+            let mut builder = client.request(method, url).body(body);
+            for (name, val) in &headers {
+                if name != header::HOST && name != header::CONTENT_LENGTH {
+                    builder = builder.header(name, val);
+                }
+            }
+            let upstream = builder.send().await.expect("proxy upstream request");
+            let status = upstream.status();
+            let resp_headers = upstream.headers().clone();
+            let resp_bytes = upstream.bytes().await.expect("read proxy response body");
+
+            if is_run_query {
+                if let Some(tx) = completed.lock().unwrap().as_ref() {
+                    let _ = tx.send(());
+                }
+            }
+
+            let mut out = axum::response::Response::builder().status(status);
+            for (name, val) in &resp_headers {
+                if name != header::CONTENT_LENGTH && name != header::TRANSFER_ENCODING {
+                    out = out.header(name, val);
+                }
+            }
+            out.body(Body::from(resp_bytes)).expect("proxy response")
+        }
+    }));
+    let srv = start_router(router).await;
+    (srv, gate, completed)
+}
+
+fn here_contains(body: &Value, name: &str) -> bool {
+    body["here"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|h| h["name"].as_str() == Some(name)))
+}
+
+fn has_event_cursor(body: &Value, cursor: i64, kind: &str, sender: &str) -> bool {
+    body["messages"].as_array().is_some_and(|arr| {
+        arr.iter().any(|m| {
+            m["cursor"].as_i64() == Some(cursor)
+                && m["kind"].as_str() == Some(kind)
+                && m["sender"].as_str() == Some(sender)
+        })
+    })
+}
+
+async fn arm_run_query_gate(
+    gate: &Arc<Mutex<Option<RunQueryGate>>>,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (hit_tx, hit_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *gate.lock().unwrap() = Some(RunQueryGate { hit_tx, release_rx });
+    (hit_rx, release_tx)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_messages_refreshes_channel_snapshot_when_leave_commits_before_query() {
+    let emu = EmulatorGuard::start("tincan-cargo-here-skew");
+    let (proxy, gate, completed) = start_firestore_run_query_proxy(emu.host.clone()).await;
+    let proxy_host = proxy.base.strip_prefix("http://").expect("http prefix");
+
+    let (products, feedback_router, site, home_html) = build_parts().expect("build_parts");
+    let store = Store::from_firestore(test_support::server_firestore(proxy_host, &emu.project));
+    let uploads = Uploads::from_storage(test_support::owner_storage(&emu.host, &emu.project));
+    let sandbox = store.sandbox_router_with_host(
+        DEFAULT_SANDBOX_HOST,
+        vec![DEFAULT_APP_ORIGIN.to_string()],
+        &uploads,
+        CHANNEL_BLOB_PREFIX,
+    );
+    let state = AppState::new(
+        store,
+        uploads,
+        DEFAULT_SANDBOX_HOST.to_string(),
+        sandbox,
+        feedback_router,
+        home_html,
+    );
+    let srv = start_router(build_router(state, products, site)).await;
+    let client = reqwest::Client::new();
+
+    let created: Value = serde_json::from_str(
+        &client
+            .post(format!("{}/channels", srv.base))
+            .body(r#"{"topic":"Reverie: here snapshot consistency"}"#)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let ch_id = created["id"].as_str().unwrap().to_string();
+
+    // 1. wait=0 path: load_live_channel reads cursor #1 (Shader reviewer present), then leave #2
+    // commits before list_messages_after runs.
+    let join1 = client
+        .post(format!("{}/c/{ch_id}/join", srv.base))
+        .header("x-sender", "Shader reviewer")
+        .header("x-agent", "codex")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(join1.status(), 201);
+
+    let (hit_rx, release_tx) = arm_run_query_gate(&gate).await;
+    let wait0_task = tokio::spawn({
+        let c = client.clone();
+        let url = format!("{}/c/{ch_id}/messages?after=0&wait=0&format=json", srv.base);
+        async move {
+            let resp = c.get(url).send().await.unwrap();
+            serde_json::from_str::<Value>(&resp.text().await.unwrap()).unwrap()
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), hit_rx)
+        .await
+        .expect("wait=0 should reach runQuery gate")
+        .unwrap();
+    let leave2 = client
+        .post(format!("{}/c/{ch_id}/leave", srv.base))
+        .header("x-sender", "Shader reviewer")
+        .header("x-agent", "codex")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(leave2.status(), 201);
+    let _ = release_tx.send(());
+    let wait0_body = tokio::time::timeout(Duration::from_secs(5), wait0_task)
+        .await
+        .expect("wait=0 request completes")
+        .unwrap();
+    assert!(has_event_cursor(&wait0_body, 2, "leave", "Shader reviewer"));
+    assert!(
+        !here_contains(&wait0_body, "Shader reviewer"),
+        "wait=0 returned leave #2 with stale here: {wait0_body}"
+    );
+
+    // 2. notified long-poll path: join #4 wakes waiter, leave #5 commits before the woken
+    // list_messages_after query executes.
+    let join3 = client
+        .post(format!("{}/c/{ch_id}/join", srv.base))
+        .header("x-sender", "Shader reviewer")
+        .header("x-agent", "codex")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(join3.status(), 201);
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    *completed.lock().unwrap() = Some(done_tx);
+
+    let wait_notify_task = tokio::spawn({
+        let c = client.clone();
+        let url = format!("{}/c/{ch_id}/messages?after=3&wait=25&format=json", srv.base);
+        async move {
+            let resp = c.get(url).send().await.unwrap();
+            serde_json::from_str::<Value>(&resp.text().await.unwrap()).unwrap()
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
+        .await
+        .expect("initial empty runQuery completes")
+        .unwrap();
+
+    let (hit_rx, release_tx) = arm_run_query_gate(&gate).await;
+    let join4 = client
+        .post(format!("{}/c/{ch_id}/join", srv.base))
+        .header("x-sender", "World builder")
+        .header("x-agent", "antigravity")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(join4.status(), 201);
+    tokio::time::timeout(Duration::from_secs(5), hit_rx)
+        .await
+        .expect("notified runQuery should reach gate")
+        .unwrap();
+    let leave5 = client
+        .post(format!("{}/c/{ch_id}/leave", srv.base))
+        .header("x-sender", "Shader reviewer")
+        .header("x-agent", "codex")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(leave5.status(), 201);
+    let _ = release_tx.send(());
+
+    let notify_body = tokio::time::timeout(Duration::from_secs(5), wait_notify_task)
+        .await
+        .expect("notified long-poll completes")
+        .unwrap();
+    assert!(has_event_cursor(&notify_body, 5, "leave", "Shader reviewer"));
+    assert!(
+        here_contains(&notify_body, "World builder"),
+        "expected World builder in here: {notify_body}"
+    );
+    assert!(
+        !here_contains(&notify_body, "Shader reviewer"),
+        "notified long-poll returned leave #5 with stale here: {notify_body}"
+    );
+
+    // 3. deadline fallback path: leave #7 commits before the post-deadline last_check query.
+    let join6 = client
+        .post(format!("{}/c/{ch_id}/join", srv.base))
+        .header("x-sender", "Shader reviewer")
+        .header("x-agent", "codex")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(join6.status(), 201);
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    *completed.lock().unwrap() = Some(done_tx);
+
+    let wait_deadline_task = tokio::spawn({
+        let c = client.clone();
+        let url = format!("{}/c/{ch_id}/messages?after=6&wait=1&format=json", srv.base);
+        async move {
+            let resp = c.get(url).send().await.unwrap();
+            serde_json::from_str::<Value>(&resp.text().await.unwrap()).unwrap()
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
+        .await
+        .expect("initial wait=1 runQuery completes")
+        .unwrap();
+
+    let (hit_rx, release_tx) = arm_run_query_gate(&gate).await;
+    tokio::time::timeout(Duration::from_secs(5), hit_rx)
+        .await
+        .expect("post-deadline runQuery should reach gate")
+        .unwrap();
+    let leave7 = client
+        .post(format!("{}/c/{ch_id}/leave", srv.base))
+        .header("x-sender", "Shader reviewer")
+        .header("x-agent", "codex")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(leave7.status(), 201);
+    let _ = release_tx.send(());
+
+    let deadline_body = tokio::time::timeout(Duration::from_secs(5), wait_deadline_task)
+        .await
+        .expect("deadline long-poll completes")
+        .unwrap();
+    assert!(has_event_cursor(&deadline_body, 7, "leave", "Shader reviewer"));
+    assert!(
+        !here_contains(&deadline_body, "Shader reviewer"),
+        "deadline fallback returned leave #7 with stale here: {deadline_body}"
+    );
+}

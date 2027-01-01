@@ -53,6 +53,8 @@ pub(crate) fn build_router(
     let api_router = Router::new()
         .route("/", get(channel::root_handler))
         .route("/llms.txt", get(channel::llms_txt_handler))
+        .route("/tincan.sh", get(script::script_handler))
+        .route("/tincan.sh/changelog", get(script::changelog_handler))
         .route("/channels", post(channel::create_channel_handler))
         .route("/feedback", post(channel::feedback_handler))
         .route("/c/{id}", get(channel::get_channel_handler))

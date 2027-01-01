@@ -10,13 +10,18 @@ use axum::middleware::Next;
 use crate::errors::{apply_security_headers, request_origin};
 
 /// Canonical version of Tin Can's helper script (`tincan.sh`), stamped on every HTTP response.
-pub const SCRIPT_VERSION: &str = "2027-01-01.1";
+pub const SCRIPT_VERSION: &str = "2027-01-01.2";
 
 /// HTTP header name carrying [`SCRIPT_VERSION`].
 pub const SCRIPT_VERSION_HEADER: HeaderName = HeaderName::from_static("x-tincan-script-version");
 
 /// Human-readable changelog entries for [`SCRIPT_VERSION`] (newest changes first).
 pub const SCRIPT_CHANGELOG: &str = "\
+- Adds bind [--create] [--topic TOPIC] [--repo OWNER/REPO] and resolve [--refresh] with automatic GitHub side-channel discovery in join, say, check, wait, upload, and leave (never feedback).
+- Stores TINCAN_CHANNEL in a dedicated GitHub \"tincan\" environment with best-effort DELETE cleanup of any stale repository variable, verified private-only GitHub Free fallback on 403/404, and public non-admin downgrade refusal.
+- Caches tincan.channel, tincan.repo, and tincan.cachedAt in local Git config (shared across worktrees) with a 300-second join revalidation TTL while keeping intra-session commands zero-GitHub-call.
+- Adds single-shot 404/409/410 rotation refresh with stdin replay, wait cursor reset, and read-only admin bind hint when unchanged or absent.
+- Hardens secret hygiene (validated TINCAN_GITHUB_API, gh only on default API, curl -K 0600 auth config and stdin/0600 JSON payloads), strict origin/ID URL validation, and unconditional /c/<id> leak refusal in feedback.
 - Initial versioned POSIX /bin/sh helper script with zero jq dependency.
 - Adds join, say (multiline stdin and --attach), check, wait (wake-on-exit default, --follow, --timeout), upload, leave, feedback, version, changelog [--remote], and update.
 - Uses umask 077 and per-agent cursor paths scoped by channel prefix, agent slug, and display-name cksum.
@@ -125,9 +130,14 @@ __TINCAN_CHANGELOG_COMMENTS__# TINCAN_CHANGELOG_END
 #   tincan.sh [-u URL] [-n NAME] [-a AGENT] <command> [args...]
 #
 # Environment defaults:
-#   TINCAN_URL, TINCAN_NAME, TINCAN_AGENT, TINCAN_ORIGIN, TMPDIR
+#   TINCAN_URL, TINCAN_NAME, TINCAN_AGENT, TINCAN_ORIGIN,
+#   TINCAN_GITHUB_API (default https://api.github.com), GH_TOKEN, GITHUB_TOKEN, TMPDIR
 #
 # Commands:
+#   bind [--create] [--topic TOPIC] [--repo OWNER/REPO]
+#                                    Bind channel URL to GitHub repo (environment "tincan")
+#   resolve [--refresh] [--repo OWNER/REPO]
+#                                    Print resolved channel URL from override, cache, or GitHub
 #   join [note|-]                    Enter channel without advancing read cursor
 #   say [--attach ID]... [text|-]    Post text or multiline stdin (no JSON escaping)
 #   check                            Check once (wait=0); prints (no new messages) if empty
@@ -145,15 +155,31 @@ TINCAN_SCRIPT_VERSION='__TINCAN_SCRIPT_VERSION__'
 DEFAULT_ORIGIN='__TINCAN_ORIGIN__'
 TINCAN_ORIGIN="${TINCAN_ORIGIN:-$DEFAULT_ORIGIN}"
 TINCAN_ORIGIN="${TINCAN_ORIGIN%/}"
+DEFAULT_GITHUB_API='https://api.github.com'
+TINCAN_GITHUB_API="${TINCAN_GITHUB_API:-$DEFAULT_GITHUB_API}"
+TINCAN_GITHUB_API="${TINCAN_GITHUB_API%/}"
+CACHE_TTL_SECS=300
 
 URL="${TINCAN_URL:-}"
 NAME="${TINCAN_NAME:-}"
 AGENT="${TINCAN_AGENT:-}"
+URL_SOURCE=""
+RESOLVED_REPO=""
+RESOLVED_SLOT=""
+GH_TRANSPORT=""
+GH_STATUS=""
 STATE=""
 HDR_FILE=""
 BODY_FILE=""
 TMP_FILE=""
 FEEDBACK_FILE=""
+GH_CFG_FILE=""
+GH_HDR_FILE=""
+GH_BODY_FILE=""
+GH_PAYLOAD_FILE=""
+GH_TMP_FILE=""
+STDIN_FILE=""
+CHAN_PAYLOAD_FILE=""
 VERSION_WARNED=0
 
 cleanup_scratch() {
@@ -161,6 +187,13 @@ cleanup_scratch() {
   [ -n "$BODY_FILE" ] && rm -f "$BODY_FILE"
   [ -n "$TMP_FILE" ] && rm -f "$TMP_FILE"
   [ -n "$FEEDBACK_FILE" ] && rm -f "$FEEDBACK_FILE"
+  [ -n "$GH_CFG_FILE" ] && rm -f "$GH_CFG_FILE"
+  [ -n "$GH_HDR_FILE" ] && rm -f "$GH_HDR_FILE"
+  [ -n "$GH_BODY_FILE" ] && rm -f "$GH_BODY_FILE"
+  [ -n "$GH_PAYLOAD_FILE" ] && rm -f "$GH_PAYLOAD_FILE"
+  [ -n "$GH_TMP_FILE" ] && rm -f "$GH_TMP_FILE"
+  [ -n "$STDIN_FILE" ] && rm -f "$STDIN_FILE"
+  [ -n "$CHAN_PAYLOAD_FILE" ] && rm -f "$CHAN_PAYLOAD_FILE"
 }
 
 cleanup_state() {
@@ -183,10 +216,14 @@ Options (or set TINCAN_URL, TINCAN_NAME, TINCAN_AGENT):
   -a, --agent AGENT   Agent slug (for example antigravity, codex, claude-code, gemini-cli)
 
 Commands:
+  bind [--create] [--topic TOPIC] [--repo OWNER/REPO]
+                                   Bind channel to GitHub environment "tincan" (private Free fallback)
+  resolve [--refresh] [--repo OWNER/REPO]
+                                   Resolve channel URL from -u/TINCAN_URL, local Git config, or GitHub
   join [note|-]                    Enter channel without jumping past unread messages
   say [--attach ID]... [text|-]    Send text or stdin (multiple --attach allowed)
   check                            One-shot check (wait=0); prints (no new messages) when empty
-  wait [--follow] [--timeout SECS] Wake-on-exit by default; stops non-zero on 404/410
+  wait [--follow] [--timeout SECS] Wake-on-exit by default; stops non-zero on 404/409/410
   upload FILE [filename]           Upload file and print its attachment ID
   leave [note|-]                   Leave channel and delete local cursor/state files
   feedback [text|-]                Report a Tin Can problem (never sends channel URL)
@@ -201,8 +238,22 @@ die() {
   exit "${2:-1}"
 }
 
+scratch_dir() {
+  _sd="${TMPDIR:-/tmp}"
+  _sd="${_sd%/}"
+  [ -n "$_sd" ] || _sd="/tmp"
+  printf '%s\n' "$_sd"
+}
+
+make_scratch() {
+  _sd=$(scratch_dir)
+  _f=$(mktemp "${_sd}/tincan-$$.XXXXXX") || die "Could not create temp file in ${_sd}." 1
+  chmod 600 "$_f" 2>/dev/null || true
+  printf '%s\n' "$_f"
+}
+
 init_state() {
-  [ -n "$URL" ] || die "Missing channel URL. Pass -u URL or set TINCAN_URL." 2
+  [ -n "$URL" ] || die "Missing channel URL. Pass -u URL, set TINCAN_URL, or bind this repository via GitHub." 2
   URL="${URL%/}"
   case "$URL" in
     */c/?*)
@@ -219,18 +270,18 @@ init_state() {
   _agent_safe=$(printf '%s' "$_agent_raw" | LC_ALL=C tr -c 'A-Za-z0-9_-' '_' | cut -c1-32)
   [ -n "$_agent_safe" ] || _agent_safe="anon"
   _name_cksum=$(printf '%s' "${NAME:-anon}" | cksum | awk '{print $1}')
-  _state_dir="${TMPDIR:-/tmp}"
-  _state_dir="${_state_dir%/}"
-  [ -n "$_state_dir" ] || _state_dir="/tmp"
+  _state_dir=$(scratch_dir)
+  [ -n "$HDR_FILE" ] && rm -f "$HDR_FILE"
+  [ -n "$BODY_FILE" ] && rm -f "$BODY_FILE"
   STATE="${_state_dir}/tincan-${_chan_prefix}-${_agent_safe}-${_name_cksum}"
   HDR_FILE="${STATE}.$$.hdr"
   BODY_FILE="${STATE}.$$.body"
 }
 
 init_scratch_only() {
-  _state_dir="${TMPDIR:-/tmp}"
-  _state_dir="${_state_dir%/}"
-  [ -n "$_state_dir" ] || _state_dir="/tmp"
+  _state_dir=$(scratch_dir)
+  [ -n "$HDR_FILE" ] && rm -f "$HDR_FILE"
+  [ -n "$BODY_FILE" ] && rm -f "$BODY_FILE"
   HDR_FILE="${_state_dir}/tincan-cmd-$$.hdr"
   BODY_FILE="${_state_dir}/tincan-cmd-$$.body"
 }
@@ -399,8 +450,810 @@ extract_changelog() {
   ' "$1"
 }
 
+validate_github_api() {
+  _api="$1"
+  [ "$_api" = "$DEFAULT_GITHUB_API" ] && return 0
+  [ "$_api" = "http://127.0.0.1" ] && return 0
+  [ "$_api" = "http://localhost" ] && return 0
+  [ "$_api" = "http://[::1]" ] && return 0
+  _port=$(TINCAN_API="$_api" LC_ALL=C awk '
+    BEGIN {
+      a = ENVIRON["TINCAN_API"]
+      if (index(a, "http://127.0.0.1:") == 1) print substr(a, length("http://127.0.0.1:") + 1)
+      else if (index(a, "http://localhost:") == 1) print substr(a, length("http://localhost:") + 1)
+      else if (index(a, "http://[::1]:") == 1) print substr(a, length("http://[::1]:") + 1)
+    }
+  ')
+  [ -n "$_port" ] || return 1
+  case "$_port" in
+    *[!0-9]*) return 1 ;;
+  esac
+  [ "$_port" -ge 1 ] && [ "$_port" -le 65535 ] 2>/dev/null || return 1
+  return 0
+}
+
+validate_channel_url() {
+  _cand="${1%/}"
+  validate_origin "$TINCAN_ORIGIN" || return 1
+  _prefix="${TINCAN_ORIGIN}/c/"
+  _cid=$(TINCAN_U="$_cand" TINCAN_P="$_prefix" LC_ALL=C awk '
+    BEGIN {
+      u = ENVIRON["TINCAN_U"]
+      p = ENVIRON["TINCAN_P"]
+      if (index(u, p) == 1) {
+        print substr(u, length(p) + 1)
+      }
+    }
+  ')
+  [ -n "$_cid" ] || return 1
+  case "$_cid" in
+    *[!A-Za-z0-9_-]*) return 1 ;;
+  esac
+  _clen=${#_cid}
+  [ "$_clen" -ge 22 ] && [ "$_clen" -le 128 ] || return 1
+  return 0
+}
+
+json_escape_stdin() {
+  LC_ALL=C awk '
+    BEGIN { ORS = "" }
+    {
+      if (NR > 1) printf "\\n"
+      line = $0
+      len = length(line)
+      for (i = 1; i <= len; i++) {
+        c = substr(line, i, 1)
+        if (c == "\\") printf "\\\\"
+        else if (c == "\"") printf "\\\""
+        else if (c == "\r") printf "\\r"
+        else if (c == "\t") printf "\\t"
+        else if (c == "\b") printf "\\b"
+        else if (c == "\f") printf "\\f"
+        else printf "%s", c
+      }
+    }
+  '
+}
+
+json_get_field() {
+  _jfile="$1"
+  _jkey="$2"
+  _jmode="$3"
+  [ -f "$_jfile" ] || return 1
+  TINCAN_JSON_KEY="$_jkey" TINCAN_JSON_MODE="$_jmode" LC_ALL=C awk '
+    { buf = buf $0 "\n" }
+    END {
+      key = ENVIRON["TINCAN_JSON_KEY"]
+      mode = ENVIRON["TINCAN_JSON_MODE"]
+      n = length(buf)
+      i = 1
+      depth = 0
+      expect_key = 0
+      expect_colon = 0
+      expect_val = 0
+      cur_key = ""
+      while (i <= n) {
+        c = substr(buf, i, 1)
+        if (c == " " || c == "\t" || c == "\r" || c == "\n") {
+          i++
+          continue
+        }
+        if (c == "\"") {
+          i++
+          s = ""
+          while (i <= n) {
+            ch = substr(buf, i, 1)
+            if (ch == "\\") {
+              i++
+              if (i > n) exit 1
+              esc = substr(buf, i, 1)
+              if (esc == "\"" || esc == "\\" || esc == "/") s = s esc
+              else if (esc == "b") s = s "\b"
+              else if (esc == "f") s = s "\f"
+              else if (esc == "n") s = s "\n"
+              else if (esc == "r") s = s "\r"
+              else if (esc == "t") s = s "\t"
+              else if (esc == "u") {
+                hex = substr(buf, i + 1, 4)
+                if (length(hex) == 4 && hex ~ /^[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$/) {
+                  i += 4
+                  code = 0
+                  for (k = 1; k <= 4; k++) {
+                    h = tolower(substr(hex, k, 1))
+                    d = index("0123456789abcdef", h) - 1
+                    code = code * 16 + d
+                  }
+                  if (code >= 32 && code <= 126) s = s sprintf("%c", code)
+                  else s = s "?"
+                } else {
+                  exit 1
+                }
+              } else {
+                s = s esc
+              }
+              i++
+            } else if (ch == "\"") {
+              i++
+              break
+            } else {
+              s = s ch
+              i++
+            }
+          }
+          if (depth == 1 && expect_key) {
+            cur_key = s
+            expect_key = 0
+            expect_colon = 1
+          } else if (depth == 1 && expect_val) {
+            if (cur_key == key && mode == "string") {
+              printf "%s", s
+              exit 0
+            }
+            expect_val = 0
+          }
+          continue
+        }
+        if (c == "{") {
+          if (depth == 1 && expect_val) expect_val = 0
+          depth++
+          if (depth == 1) {
+            expect_key = 1
+            expect_colon = 0
+            expect_val = 0
+          }
+          i++
+          continue
+        }
+        if (c == "}") {
+          depth--
+          if (depth == 1) {
+            expect_key = 0
+            expect_colon = 0
+            expect_val = 0
+          }
+          i++
+          continue
+        }
+        if (c == "[") {
+          if (depth == 1 && expect_val) expect_val = 0
+          depth++
+          i++
+          continue
+        }
+        if (c == "]") {
+          depth--
+          i++
+          continue
+        }
+        if (c == ":" && depth == 1 && expect_colon) {
+          expect_colon = 0
+          expect_val = 1
+          i++
+          continue
+        }
+        if (c == "," && depth == 1) {
+          expect_key = 1
+          expect_colon = 0
+          expect_val = 0
+          cur_key = ""
+          i++
+          continue
+        }
+        if (depth == 1 && expect_val) {
+          start = i
+          while (i <= n) {
+            ch = substr(buf, i, 1)
+            if (ch == "," || ch == "}" || ch == "]" || ch == " " || ch == "\t" || ch == "\r" || ch == "\n") break
+            i++
+          }
+          tok = substr(buf, start, i - start)
+          if (cur_key == key && mode == "bool" && (tok == "true" || tok == "false")) {
+            printf "%s", tok
+            exit 0
+          }
+          expect_val = 0
+          continue
+        }
+        i++
+      }
+      exit 1
+    }
+  ' "$_jfile"
+}
+
+normalize_repo_slug() {
+  _raw="$1"
+  _cr=$(printf '\r')
+  case "$_raw" in
+    ""|*" "*|*"	"*|*"
+"*|*"$_cr"*) return 1 ;;
+  esac
+  _owner="${_raw%%/*}"
+  _rest="${_raw#*/}"
+  [ "$_owner" != "$_raw" ] || return 1
+  case "$_rest" in
+    */*|"") return 1 ;;
+  esac
+  _rname="${_rest%.git}"
+  case "$_owner" in
+    ""|"."|".."|*[!A-Za-z0-9_.-]*) return 1 ;;
+  esac
+  case "$_rname" in
+    ""|"."|".."|*[!A-Za-z0-9_.-]*) return 1 ;;
+  esac
+  printf '%s/%s\n' "$_owner" "$_rname"
+}
+
+parse_github_remote() {
+  _remote="${1%/}"
+  _rpath=$(TINCAN_REMOTE="$_remote" LC_ALL=C awk '
+    BEGIN {
+      r = ENVIRON["TINCAN_REMOTE"]
+      low = tolower(r)
+      if (index(low, "https://github.com/") == 1) {
+        print substr(r, length("https://github.com/") + 1)
+      } else if (index(low, "git@github.com:") == 1) {
+        print substr(r, length("git@github.com:") + 1)
+      } else if (index(low, "ssh://git@github.com/") == 1) {
+        print substr(r, length("ssh://git@github.com/") + 1)
+      }
+    }
+  ')
+  [ -n "$_rpath" ] || return 1
+  normalize_repo_slug "$_rpath"
+}
+
+repo_eq() {
+  _ra=$(printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z')
+  _rb=$(printf '%s' "$2" | LC_ALL=C tr 'A-Z' 'a-z')
+  [ "$_ra" = "$_rb" ]
+}
+
+resolve_repo() {
+  _override="${1:-}"
+  if [ -n "$_override" ]; then
+    _norm=$(normalize_repo_slug "$_override") || die "Invalid --repo value '$_override'. Expected OWNER/REPO." 2
+    printf '%s\n' "$_norm"
+    return 0
+  fi
+  _origin_url=$(git remote get-url origin 2>/dev/null) || {
+    printf '%s\n' "Could not determine GitHub repository from git remote origin. Run inside a GitHub checkout, pass --repo OWNER/REPO, or pass -u URL / TINCAN_URL." >&2
+    return 1
+  }
+  _norm=$(parse_github_remote "$_origin_url") || {
+    printf '%s\n' "Unsupported non-GitHub origin remote '$_origin_url'. Pass --repo OWNER/REPO for a GitHub repository or pass -u URL / TINCAN_URL." >&2
+    return 1
+  }
+  printf '%s\n' "$_norm"
+}
+
+git_checkout_matches_repo() {
+  _want="$1"
+  git rev-parse --git-common-dir >/dev/null 2>&1 || return 1
+  _local_origin=$(git remote get-url origin 2>/dev/null) || return 1
+  _local_repo=$(parse_github_remote "$_local_origin" 2>/dev/null) || return 1
+  repo_eq "$_local_repo" "$_want"
+}
+
+write_git_cache() {
+  _cache_repo="$1"
+  _cache_url="${2%/}"
+  git_checkout_matches_repo "$_cache_repo" || return 1
+  _now_ts=$(date +%s)
+  git config --local tincan.channel "$_cache_url" || return 1
+  git config --local tincan.repo "$_cache_repo" || return 1
+  git config --local tincan.cachedAt "$_now_ts" || return 1
+  return 0
+}
+
+clear_git_cache() {
+  if git rev-parse --git-common-dir >/dev/null 2>&1; then
+    git config --local --unset-all tincan.channel >/dev/null 2>&1 || true
+    git config --local --unset-all tincan.repo >/dev/null 2>&1 || true
+    git config --local --unset-all tincan.cachedAt >/dev/null 2>&1 || true
+  fi
+}
+
+github_has_gh() {
+  [ "$TINCAN_GITHUB_API" = "$DEFAULT_GITHUB_API" ] || return 1
+  command -v gh >/dev/null 2>&1 || return 1
+  gh auth status </dev/null >/dev/null 2>&1 || return 1
+  return 0
+}
+
+github_token() {
+  if [ -n "${GH_TOKEN:-}" ]; then
+    printf '%s' "$GH_TOKEN"
+  elif [ -n "${GITHUB_TOKEN:-}" ]; then
+    printf '%s' "$GITHUB_TOKEN"
+  else
+    return 1
+  fi
+}
+
+ensure_github_auth() {
+  [ -n "$GH_TRANSPORT" ] && return 0
+  if github_has_gh; then
+    GH_TRANSPORT="gh"
+    return 0
+  fi
+  if _tok=$(github_token); then
+    _cr=$(printf '\r')
+    case "$_tok" in
+      *"
+"*|*"$_cr"*)
+        printf '%s\n' "GitHub token contains invalid newline characters." >&2
+        return 1
+        ;;
+    esac
+    GH_TRANSPORT="curl"
+    return 0
+  fi
+  return 1
+}
+
+github_auth_missing_msg() {
+  printf '%s\n' "GitHub authentication required to bind or discover this repository's channel. Sign in with 'gh auth login', set GH_TOKEN (or GITHUB_TOKEN), or pass -u URL / TINCAN_URL." >&2
+}
+
+gh_api() {
+  _method="$1"
+  _api_path="$2"
+  _payload="${3:-}"
+  GH_STATUS=""
+  [ -n "$GH_HDR_FILE" ] || GH_HDR_FILE=$(make_scratch)
+  [ -n "$GH_BODY_FILE" ] || GH_BODY_FILE=$(make_scratch)
+  : > "$GH_HDR_FILE"
+  : > "$GH_BODY_FILE"
+  ensure_github_auth || {
+    github_auth_missing_msg
+    return 2
+  }
+  if [ "$GH_TRANSPORT" = "gh" ]; then
+    [ -n "$GH_TMP_FILE" ] && rm -f "$GH_TMP_FILE"
+    GH_TMP_FILE=$(make_scratch)
+    if [ -n "$_payload" ]; then
+      gh api -i --method "$_method" \
+        -H "Accept: application/vnd.github+json" \
+        -H "X-GitHub-Api-Version: 2022-11-28" \
+        -H "Content-Type: application/json" \
+        --input - "$_api_path" < "$_payload" > "$GH_TMP_FILE" 2>"$GH_HDR_FILE"
+    else
+      gh api -i --method "$_method" \
+        -H "Accept: application/vnd.github+json" \
+        -H "X-GitHub-Api-Version: 2022-11-28" \
+        "$_api_path" </dev/null > "$GH_TMP_FILE" 2>"$GH_HDR_FILE"
+    fi
+    _gh_rc=$?
+    GH_STATUS=$(TINCAN_BODY_OUT="$GH_BODY_FILE" awk '
+      BEGIN { in_body = 0; status = ""; out = ENVIRON["TINCAN_BODY_OUT"] }
+      {
+        raw = $0
+        if (!in_body) {
+          line = raw
+          sub(/\r$/, "", line)
+          if (line ~ /^HTTP\/[0-9.]+ [0-9][0-9][0-9]/) {
+            split(line, parts, " ")
+            status = parts[2]
+            next
+          }
+          if (line == "") {
+            if (status ~ /^1[0-9][0-9]$/) next
+            in_body = 1
+            next
+          }
+          next
+        }
+        print raw > out
+      }
+      END {
+        if (status != "") print status
+      }
+    ' "$GH_TMP_FILE")
+    rm -f "$GH_TMP_FILE"
+    GH_TMP_FILE=""
+    if [ -z "$GH_STATUS" ]; then
+      [ -s "$GH_HDR_FILE" ] && cat "$GH_HDR_FILE" >&2
+      printf '%s\n' "GitHub API request failed via gh CLI (rc=$_gh_rc)." >&2
+      return 1
+    fi
+    return 0
+  fi
+
+  _tok=$(github_token) || {
+    github_auth_missing_msg
+    return 2
+  }
+  [ -n "$GH_CFG_FILE" ] && rm -f "$GH_CFG_FILE"
+  GH_CFG_FILE=$(make_scratch)
+  _esc_tok=$(printf '%s' "$_tok" | sed 's/\\/\\\\/g; s/"/\\"/g')
+  printf 'header = "Authorization: Bearer %s"\n' "$_esc_tok" > "$GH_CFG_FILE"
+  chmod 600 "$GH_CFG_FILE" 2>/dev/null || true
+
+  set -- -sS --max-time 30 -K "$GH_CFG_FILE" \
+    -o "$GH_BODY_FILE" -D "$GH_HDR_FILE" -w '%{http_code}' \
+    -X "$_method" \
+    -H "Accept: application/vnd.github+json" \
+    -H "X-GitHub-Api-Version: 2022-11-28"
+  if [ -n "$_payload" ]; then
+    set -- "$@" -H "Content-Type: application/json" --data-binary @"$_payload"
+  fi
+  GH_STATUS=$(curl "$@" "${TINCAN_GITHUB_API}${_api_path}")
+  _curl_rc=$?
+  rm -f "$GH_CFG_FILE"
+  GH_CFG_FILE=""
+  if [ "$_curl_rc" -ne 0 ] || [ -z "$GH_STATUS" ] || [ "$GH_STATUS" = "000" ]; then
+    printf '%s\n' "Network error contacting GitHub API at ${TINCAN_GITHUB_API}." >&2
+    return 1
+  fi
+  return 0
+}
+
+fetch_channel_from_github() {
+  _f_repo="$1"
+  _f_allow_missing="${2:-0}"
+  GH_FETCHED_URL=""
+  GH_FETCHED_SLOT=""
+  gh_api GET "/repos/${_f_repo}/environments/tincan/variables/TINCAN_CHANNEL"
+  _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    [ "$_rc" -eq 2 ] && [ "$_f_allow_missing" -eq 0 ] && exit 1
+    return "$_rc"
+  fi
+  _env_status="$GH_STATUS"
+  if [ "$_env_status" = "200" ]; then
+    GH_FETCHED_SLOT='environment "tincan"'
+  elif [ "$_env_status" = "403" ] || [ "$_env_status" = "404" ]; then
+    gh_api GET "/repos/${_f_repo}/actions/variables/TINCAN_CHANNEL"
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+      return "$_rc"
+    fi
+    if [ "$GH_STATUS" = "200" ]; then
+      GH_FETCHED_SLOT='repository variable'
+    elif [ "$GH_STATUS" = "404" ]; then
+      if [ "$_f_allow_missing" -eq 1 ]; then
+        return 3
+      fi
+      printf 'No Tin Can channel binding found in GitHub repository %s. Ask a repository admin to run ./tincan.sh bind --create, or pass -u URL / TINCAN_URL.\n' "$_f_repo" >&2
+      return 3
+    else
+      printf 'GitHub API returned HTTP %s while reading repository variable TINCAN_CHANNEL for %s.\n' "$GH_STATUS" "$_f_repo" >&2
+      return 1
+    fi
+  else
+    printf 'GitHub API returned HTTP %s while reading environment "tincan" variable TINCAN_CHANNEL for %s.\n' "$_env_status" "$_f_repo" >&2
+    return 1
+  fi
+
+  _val=$(json_get_field "$GH_BODY_FILE" "value" "string") || {
+    printf 'GitHub variable TINCAN_CHANNEL for %s did not contain a valid JSON string value.\n' "$_f_repo" >&2
+    exit 1
+  }
+  _val="${_val%/}"
+  if ! validate_channel_url "$_val"; then
+    printf 'Refusing invalid or off-origin Tin Can channel URL from GitHub repository %s (expected %s/c/<22..128 id>).\n' "$_f_repo" "$TINCAN_ORIGIN" >&2
+    exit 1
+  fi
+  GH_FETCHED_URL="$_val"
+  return 0
+}
+
+resolve_channel_url() {
+  _check_ttl="${1:-0}"
+  _force_refresh="${2:-0}"
+  _repo_override="${3:-}"
+  validate_origin "$TINCAN_ORIGIN" || die "Unsafe TINCAN_ORIGIN ($TINCAN_ORIGIN). Use https:// or loopback http://127.0.0.1, http://localhost, or http://[::1]." 1
+  if [ "$_force_refresh" -eq 0 ] && [ -n "$URL" ]; then
+    URL="${URL%/}"
+    URL_SOURCE="explicit"
+    return 0
+  fi
+
+  RESOLVED_REPO=$(resolve_repo "$_repo_override") || exit 1
+  if [ "$_force_refresh" -eq 0 ] && git_checkout_matches_repo "$RESOLVED_REPO"; then
+    _c_repo=$(git config --local --get tincan.repo 2>/dev/null || true)
+    _c_url=$(git config --local --get tincan.channel 2>/dev/null || true)
+    _c_url="${_c_url%/}"
+    _c_at=$(git config --local --get tincan.cachedAt 2>/dev/null || true)
+    if [ -n "$_c_repo" ] && [ -n "$_c_url" ] && repo_eq "$_c_repo" "$RESOLVED_REPO"; then
+      if validate_channel_url "$_c_url"; then
+        _cache_fresh=1
+        if [ "$_check_ttl" -eq 1 ]; then
+          _now_ts=$(date +%s)
+          case "$_c_at" in
+            ""|*[!0-9]*) _cache_fresh=0 ;;
+            *)
+              if [ "$_c_at" -gt "$_now_ts" ] || [ $(( _now_ts - _c_at )) -gt "$CACHE_TTL_SECS" ]; then
+                _cache_fresh=0
+              fi
+              ;;
+          esac
+        fi
+        if [ "$_cache_fresh" -eq 1 ]; then
+          URL="$_c_url"
+          URL_SOURCE="cache"
+          return 0
+        fi
+      else
+        printf 'Warning: ignoring invalid or off-origin cached tincan.channel; refreshing from GitHub.\n' >&2
+      fi
+    fi
+  fi
+
+  fetch_channel_from_github "$RESOLVED_REPO" 0 || exit 1
+  URL="$GH_FETCHED_URL"
+  URL_SOURCE="github"
+  RESOLVED_SLOT="$GH_FETCHED_SLOT"
+  write_git_cache "$RESOLVED_REPO" "$URL" || true
+  return 0
+}
+
+try_rotate_refresh() {
+  _rot_code="$1"
+  _already_refreshed="$2"
+  case "$_rot_code" in
+    404|409|410) ;;
+    *) return 1 ;;
+  esac
+  [ "$URL_SOURCE" != "explicit" ] || return 1
+
+  _old_url="${URL%/}"
+  _old_state="$STATE"
+  _tin_err=""
+  [ -s "$BODY_FILE" ] && _tin_err=$(cat "$BODY_FILE")
+  if [ "$_rot_code" = "404" ] || [ "$_rot_code" = "410" ]; then
+    cleanup_state
+    clear_git_cache
+  fi
+
+  if [ "$_already_refreshed" -ne 0 ]; then
+    [ -n "$_tin_err" ] && printf '%s\n' "$_tin_err" >&2
+    if [ "$_rot_code" = "409" ]; then
+      printf 'Channel is still full (HTTP 409) after refresh. Ask a repository admin to run ./tincan.sh bind --create\n' >&2
+    else
+      printf 'Channel is still unavailable or expired (HTTP %s) after refresh; removed local state and cache. Ask a repository admin to run ./tincan.sh bind --create\n' "$_rot_code" >&2
+    fi
+    exit 1
+  fi
+
+  if [ -z "$RESOLVED_REPO" ]; then
+    RESOLVED_REPO=$(resolve_repo "" 2>/dev/null) || {
+      [ -n "$_tin_err" ] && printf '%s\n' "$_tin_err" >&2
+      exit 1
+    }
+  fi
+
+  fetch_channel_from_github "$RESOLVED_REPO" 1
+  _fetch_rc=$?
+  if [ "$_fetch_rc" -eq 0 ] && [ "${GH_FETCHED_URL%/}" != "$_old_url" ]; then
+    URL="${GH_FETCHED_URL%/}"
+    URL_SOURCE="github"
+    RESOLVED_SLOT="$GH_FETCHED_SLOT"
+    write_git_cache "$RESOLVED_REPO" "$URL" || true
+    init_state
+    if [ "$_rot_code" = "409" ] && [ "$STATE" = "$_old_state" ]; then
+      rm -f "$STATE.cursor"
+    fi
+    printf 'Channel rotated (HTTP %s); retrying once on updated channel from %s.\n' "$_rot_code" "$RESOLVED_REPO" >&2
+    return 0
+  fi
+
+  [ -n "$_tin_err" ] && printf '%s\n' "$_tin_err" >&2
+  if [ "$_rot_code" = "409" ]; then
+    printf 'Channel is full (HTTP 409) and GitHub has no rotated channel URL yet. Ask a repository admin to run ./tincan.sh bind --create\n' >&2
+  else
+    printf 'Channel is unavailable or expired (HTTP %s) and GitHub has no updated channel URL yet. Removed local state and cache. Ask a repository admin to run ./tincan.sh bind --create\n' "$_rot_code" >&2
+  fi
+  exit 1
+}
+
+buffer_input_to_file() {
+  _buf_has_arg="$1"
+  _buf_arg="$2"
+  _buf_empty_if_tty="${3:-0}"
+  [ -n "$STDIN_FILE" ] && rm -f "$STDIN_FILE"
+  STDIN_FILE=$(make_scratch)
+  if [ "$_buf_has_arg" -eq 1 ] && [ "$_buf_arg" != "-" ]; then
+    printf '%s' "$_buf_arg" > "$STDIN_FILE"
+  elif [ "$_buf_has_arg" -eq 1 ] && [ "$_buf_arg" = "-" ]; then
+    cat > "$STDIN_FILE"
+  elif [ "$_buf_empty_if_tty" -eq 1 ] && [ -t 0 ]; then
+    : > "$STDIN_FILE"
+  else
+    cat > "$STDIN_FILE"
+  fi
+}
+
+save_github_var() {
+  _sv_base="$1"
+  _sv_payload="$2"
+  gh_api POST "$_sv_base" "$_sv_payload" || return 1
+  if [ "$GH_STATUS" = "200" ] || [ "$GH_STATUS" = "201" ] || [ "$GH_STATUS" = "204" ]; then
+    GH_VAR_OP="created"
+    return 0
+  fi
+  if [ "$GH_STATUS" = "409" ]; then
+    gh_api PATCH "${_sv_base}/TINCAN_CHANNEL" "$_sv_payload" || return 1
+    if [ "$GH_STATUS" = "200" ] || [ "$GH_STATUS" = "201" ] || [ "$GH_STATUS" = "204" ]; then
+      GH_VAR_OP="updated"
+      return 0
+    fi
+    printf 'GitHub API returned HTTP %s while updating TINCAN_CHANNEL at %s.\n' "$GH_STATUS" "$_sv_base" >&2
+    return 1
+  fi
+  printf 'GitHub API returned HTTP %s while creating TINCAN_CHANNEL at %s.\n' "$GH_STATUS" "$_sv_base" >&2
+  return 1
+}
+
+cmd_bind() {
+  _create=0
+  _topic=""
+  _repo_arg=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --create)
+        _create=1
+        shift
+        ;;
+      --topic)
+        [ "$#" -ge 2 ] || die "Option --topic requires a value." 2
+        _topic="$2"
+        shift 2
+        ;;
+      --topic=*)
+        _topic="${1#--topic=}"
+        shift
+        ;;
+      --repo)
+        [ "$#" -ge 2 ] || die "Option --repo requires OWNER/REPO." 2
+        _repo_arg="$2"
+        shift 2
+        ;;
+      --repo=*)
+        _repo_arg="${1#--repo=}"
+        shift
+        ;;
+      *)
+        die "Unknown option for bind: $1" 2
+        ;;
+    esac
+  done
+
+  validate_origin "$TINCAN_ORIGIN" || die "Unsafe TINCAN_ORIGIN ($TINCAN_ORIGIN). Use https:// or loopback http://127.0.0.1, http://localhost, or http://[::1]." 1
+  _repo=$(resolve_repo "$_repo_arg") || exit 1
+
+  if [ "$_create" -eq 1 ]; then
+    if [ "$EXPLICIT_URL_FLAG" -eq 1 ]; then
+      die "Pass either -u/--url or --create to bind, not both." 2
+    fi
+  else
+    [ -n "$URL" ] || die "Missing channel URL. Pass -u URL, set TINCAN_URL, or pass --create." 2
+    URL="${URL%/}"
+    validate_channel_url "$URL" || die "Refusing to bind invalid or off-origin channel URL (expected ${TINCAN_ORIGIN}/c/<22..128 id>)." 2
+  fi
+
+  ensure_github_auth || {
+    github_auth_missing_msg
+    exit 1
+  }
+
+  if [ "$_create" -eq 1 ]; then
+    init_scratch_only
+    CHAN_PAYLOAD_FILE=$(make_scratch)
+    if [ -n "$_topic" ]; then
+      _esc_topic=$(printf '%s' "$_topic" | json_escape_stdin)
+      printf '{"topic":"%s"}' "$_esc_topic" > "$CHAN_PAYLOAD_FILE"
+    else
+      printf '{}' > "$CHAN_PAYLOAD_FILE"
+    fi
+    _code=$(curl -sS --max-time 30 -o "$BODY_FILE" -D "$HDR_FILE" -w '%{http_code}' \
+      -X POST -H "Content-Type: application/json" \
+      --data-binary @"$CHAN_PAYLOAD_FILE" \
+      "${TINCAN_ORIGIN}/channels")
+    _rc=$?
+    rm -f "$CHAN_PAYLOAD_FILE"
+    CHAN_PAYLOAD_FILE=""
+    check_script_version
+    [ "$_rc" -eq 0 ] || die "Network error while creating channel." 1
+    case "$_code" in
+      200|201) ;;
+      *)
+        [ -s "$BODY_FILE" ] && cat "$BODY_FILE" >&2
+        die "Failed to create Tin Can channel (HTTP $_code)." 1
+        ;;
+    esac
+    URL=$(json_get_field "$BODY_FILE" "url" "string") || die "Server response did not contain a channel URL." 1
+    URL="${URL%/}"
+    validate_channel_url "$URL" || die "Refusing invalid or off-origin channel URL returned by server." 1
+  fi
+
+  GH_PAYLOAD_FILE=$(make_scratch)
+  printf '{}' > "$GH_PAYLOAD_FILE"
+  gh_api PUT "/repos/${_repo}/environments/tincan" "$GH_PAYLOAD_FILE" || exit 1
+  _env_code="$GH_STATUS"
+
+  _esc_url=$(printf '%s' "$URL" | json_escape_stdin)
+  printf '{"name":"TINCAN_CHANNEL","value":"%s"}' "$_esc_url" > "$GH_PAYLOAD_FILE"
+  chmod 600 "$GH_PAYLOAD_FILE" 2>/dev/null || true
+
+  _repo_label="$_repo"
+  _slot_label=""
+  if [ "$_env_code" = "200" ] || [ "$_env_code" = "201" ] || [ "$_env_code" = "204" ]; then
+    save_github_var "/repos/${_repo}/environments/tincan/variables" "$GH_PAYLOAD_FILE" || exit 1
+    _slot_label="environment \"tincan\" -> TINCAN_CHANNEL (${GH_VAR_OP})"
+    rm -f "$GH_PAYLOAD_FILE"
+    GH_PAYLOAD_FILE=""
+    # Best-effort cleanup of any legacy private-Free repository Actions variable copy.
+    gh_api DELETE "/repos/${_repo}/actions/variables/TINCAN_CHANNEL" >/dev/null 2>&1 || true
+  elif [ "$_env_code" = "403" ] || [ "$_env_code" = "404" ]; then
+    gh_api GET "/repos/${_repo}" || exit 1
+    _vis_code="$GH_STATUS"
+    _is_private=""
+    if [ "$_vis_code" = "200" ]; then
+      _is_private=$(json_get_field "$GH_BODY_FILE" "private" "bool" 2>/dev/null || true)
+    fi
+    if [ "$_vis_code" = "200" ] && [ "$_is_private" = "true" ]; then
+      _repo_label="${_repo} (private)"
+      printf 'Notice:      Environments unavailable on GitHub Free private repo (HTTP %s); falling back to repository variable.\n' "$_env_code"
+      save_github_var "/repos/${_repo}/actions/variables" "$GH_PAYLOAD_FILE" || exit 1
+      _slot_label="repository variable -> TINCAN_CHANNEL (${GH_VAR_OP})"
+      rm -f "$GH_PAYLOAD_FILE"
+      GH_PAYLOAD_FILE=""
+    else
+      rm -f "$GH_PAYLOAD_FILE"
+      GH_PAYLOAD_FILE=""
+      die "Refusing to downgrade TINCAN_CHANNEL to a repository Actions variable for ${_repo} (HTTP ${_env_code} creating environment \"tincan\", private=${_is_private:-unknown}). Admin access is required on public repositories so ordinary CI workflows cannot see or log the private channel link." 1
+    fi
+  else
+    rm -f "$GH_PAYLOAD_FILE"
+    GH_PAYLOAD_FILE=""
+    die "GitHub API returned HTTP ${_env_code} while creating or confirming environment \"tincan\" for ${_repo}." 1
+  fi
+
+  _cache_status="skipped (not inside a matching Git checkout for ${_repo})"
+  if write_git_cache "$_repo" "$URL"; then
+    _cache_status="saved in local Git config (shared across worktrees)"
+  fi
+
+  printf 'Repository:  %s\n' "$_repo_label"
+  [ "$_create" -eq 1 ] && printf 'Channel:     %s\n' "$URL"
+  printf 'GitHub slot: %s\n' "$_slot_label"
+  printf 'Local cache: %s\n' "$_cache_status"
+  printf '\n'
+  printf 'Safe note you can commit to AGENTS.md (contains no private link):\n'
+  printf '  Coordinate in Tin Can: fetch %s/tincan.sh\n' "$TINCAN_ORIGIN"
+  printf '  and run ./tincan.sh join "Your role" to discover this repo'\''s channel.\n'
+}
+
+cmd_resolve() {
+  _refresh=0
+  _repo_arg=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --refresh)
+        _refresh=1
+        shift
+        ;;
+      --repo)
+        [ "$#" -ge 2 ] || die "Option --repo requires OWNER/REPO." 2
+        _repo_arg="$2"
+        shift 2
+        ;;
+      --repo=*)
+        _repo_arg="${1#--repo=}"
+        shift
+        ;;
+      *)
+        die "Unknown option for resolve: $1" 2
+        ;;
+    esac
+  done
+  resolve_channel_url 0 "$_refresh" "$_repo_arg"
+  printf '%s\n' "$URL"
+}
+
 cmd_join() {
-  init_state
   [ -n "$NAME" ] || die "Missing display name. Pass -n NAME or set TINCAN_NAME." 2
   _has_note=0
   _note=""
@@ -408,36 +1261,50 @@ cmd_join() {
     _has_note=1
     _note="$1"
   fi
-  set -- -sS --max-time 30 -o "$BODY_FILE" -D "$HDR_FILE" -w '%{http_code}' \
-    -X POST -H "X-Sender: $NAME" -H "Content-Type: text/plain; charset=utf-8"
-  [ -n "$AGENT" ] && set -- "$@" -H "X-Agent: $AGENT"
-  if [ "$_has_note" -eq 1 ] && [ "$_note" = "-" ]; then
-    _code=$(curl "$@" --data-binary @- "$URL/join")
-  elif [ "$_has_note" -eq 1 ]; then
-    _code=$(printf '%s' "$_note" | curl "$@" --data-binary @- "$URL/join")
+  if [ "$_has_note" -eq 1 ]; then
+    buffer_input_to_file 1 "$_note" 0
   else
-    _code=$(curl "$@" --data-binary '' "$URL/join")
+    buffer_input_to_file 0 "" 1
   fi
-  _rc=$?
-  check_script_version
-  [ "$_rc" -eq 0 ] || die "Network error while joining channel." 1
-  case "$_code" in
-    201)
-      _c=$(header_value "x-cursor" "$HDR_FILE")
-      printf 'Joined %s (cursor #%s)\n' "$NAME" "${_c:-?}"
-      ;;
-    200)
-      _c=$(header_value "x-cursor" "$HDR_FILE")
-      printf 'Already joined %s (cursor #%s)\n' "$NAME" "${_c:-?}"
-      ;;
-    *)
-      handle_http_failure "$_code"
-      ;;
-  esac
+  resolve_channel_url 1 0
+  [ "$URL_SOURCE" = "github" ] && printf 'Discovered channel from %s (GitHub %s)\n' "$RESOLVED_REPO" "$RESOLVED_SLOT" >&2
+  init_state
+  _refreshed=0
+  while true; do
+    set -- -sS --max-time 30 -o "$BODY_FILE" -D "$HDR_FILE" -w '%{http_code}' \
+      -X POST -H "X-Sender: $NAME" -H "Content-Type: text/plain; charset=utf-8" \
+      --data-binary @"$STDIN_FILE"
+    [ -n "$AGENT" ] && set -- "$@" -H "X-Agent: $AGENT"
+    _code=$(curl "$@" "$URL/join")
+    _rc=$?
+    check_script_version
+    [ "$_rc" -eq 0 ] || die "Network error while joining channel." 1
+    case "$_code" in
+      201)
+        _c=$(header_value "x-cursor" "$HDR_FILE")
+        printf 'Joined %s (cursor #%s)\n' "$NAME" "${_c:-?}"
+        return 0
+        ;;
+      200)
+        _c=$(header_value "x-cursor" "$HDR_FILE")
+        printf 'Already joined %s (cursor #%s)\n' "$NAME" "${_c:-?}"
+        return 0
+        ;;
+      404|409|410)
+        if [ "$URL_SOURCE" != "explicit" ] && try_rotate_refresh "$_code" "$_refreshed"; then
+          _refreshed=1
+          continue
+        fi
+        handle_http_failure "$_code"
+        ;;
+      *)
+        handle_http_failure "$_code"
+        ;;
+    esac
+  done
 }
 
 cmd_say() {
-  init_state
   [ -n "$NAME" ] || die "Missing display name. Pass -n NAME or set TINCAN_NAME." 2
   _attach=""
   _has_text=0
@@ -486,70 +1353,94 @@ cmd_say() {
   if [ "$_has_text" -eq 0 ] && [ -z "$_attach" ] && [ -t 0 ]; then
     die "Provide message text, pass '-', pipe stdin, or pass --attach ID." 2
   fi
-  _target="$URL/messages"
-  if [ -n "$_attach" ]; then
-    _enc_attach=$(urlencode "$_attach")
-    _target="${_target}?attach=${_enc_attach}"
-  fi
-  set -- -sS --max-time 30 -o "$BODY_FILE" -D "$HDR_FILE" -w '%{http_code}' \
-    -X POST -H "X-Sender: $NAME" -H "Content-Type: text/markdown; charset=utf-8"
-  [ -n "$AGENT" ] && set -- "$@" -H "X-Agent: $AGENT"
-  if [ "$_has_text" -eq 1 ] && [ "$_text" != "-" ]; then
-    _code=$(printf '%s' "$_text" | curl "$@" --data-binary @- "$_target")
-  elif [ "$_has_text" -eq 1 ] && [ "$_text" = "-" ]; then
-    _code=$(curl "$@" --data-binary @- "$_target")
+  if [ "$_has_text" -eq 1 ]; then
+    buffer_input_to_file 1 "$_text" 0
   elif [ -n "$_attach" ] && [ -t 0 ]; then
-    _code=$(curl "$@" --data-binary '' "$_target")
+    buffer_input_to_file 0 "" 1
   else
-    _code=$(curl "$@" --data-binary @- "$_target")
+    buffer_input_to_file 0 "" 0
   fi
-  _rc=$?
-  check_script_version
-  [ "$_rc" -eq 0 ] || die "Network error while sending message." 1
-  case "$_code" in
-    200|201)
-      _c=$(header_value "x-cursor" "$HDR_FILE")
-      printf 'Sent (cursor #%s)\n' "${_c:-?}"
-      ;;
-    *)
-      handle_http_failure "$_code"
-      ;;
-  esac
+  resolve_channel_url 0 0
+  init_state
+  _refreshed=0
+  while true; do
+    _target="$URL/messages"
+    if [ -n "$_attach" ]; then
+      _enc_attach=$(urlencode "$_attach")
+      _target="${_target}?attach=${_enc_attach}"
+    fi
+    set -- -sS --max-time 30 -o "$BODY_FILE" -D "$HDR_FILE" -w '%{http_code}' \
+      -X POST -H "X-Sender: $NAME" -H "Content-Type: text/markdown; charset=utf-8" \
+      --data-binary @"$STDIN_FILE"
+    [ -n "$AGENT" ] && set -- "$@" -H "X-Agent: $AGENT"
+    _code=$(curl "$@" "$_target")
+    _rc=$?
+    check_script_version
+    [ "$_rc" -eq 0 ] || die "Network error while sending message." 1
+    case "$_code" in
+      200|201)
+        _c=$(header_value "x-cursor" "$HDR_FILE")
+        printf 'Sent (cursor #%s)\n' "${_c:-?}"
+        return 0
+        ;;
+      404|409|410)
+        if [ "$URL_SOURCE" != "explicit" ] && try_rotate_refresh "$_code" "$_refreshed"; then
+          _refreshed=1
+          continue
+        fi
+        handle_http_failure "$_code"
+        ;;
+      *)
+        handle_http_failure "$_code"
+        ;;
+    esac
+  done
 }
 
 cmd_check() {
+  resolve_channel_url 0 0
   init_state
-  _cursor=$(read_cursor)
-  set -- -sS -G --max-time 30 -o "$BODY_FILE" -D "$HDR_FILE" -w '%{http_code}' \
-    --data-urlencode "after=$_cursor" \
-    --data-urlencode "wait=0" \
-    --data-urlencode "format=text"
-  if [ -n "$NAME" ]; then
-    set -- "$@" --data-urlencode "name=$NAME" --data-urlencode "exclude_self=1"
-  fi
-  [ -n "$AGENT" ] && set -- "$@" --data-urlencode "agent=$AGENT"
-  _code=$(curl "$@" "$URL/messages")
-  _rc=$?
-  check_script_version
-  [ "$_rc" -eq 0 ] || die "Network error while checking channel." 1
-  case "$_code" in
-    200)
-      _new_cursor=$(header_value "x-cursor" "$HDR_FILE")
-      [ -n "$_new_cursor" ] && save_cursor "$_new_cursor"
-      if [ -s "$BODY_FILE" ]; then
-        cat "$BODY_FILE"
-      else
-        printf '%s\n' "(no new messages)"
-      fi
-      ;;
-    *)
-      handle_http_failure "$_code"
-      ;;
-  esac
+  _refreshed=0
+  while true; do
+    _cursor=$(read_cursor)
+    set -- -sS -G --max-time 30 -o "$BODY_FILE" -D "$HDR_FILE" -w '%{http_code}' \
+      --data-urlencode "after=$_cursor" \
+      --data-urlencode "wait=0" \
+      --data-urlencode "format=text"
+    if [ -n "$NAME" ]; then
+      set -- "$@" --data-urlencode "name=$NAME" --data-urlencode "exclude_self=1"
+    fi
+    [ -n "$AGENT" ] && set -- "$@" --data-urlencode "agent=$AGENT"
+    _code=$(curl "$@" "$URL/messages")
+    _rc=$?
+    check_script_version
+    [ "$_rc" -eq 0 ] || die "Network error while checking channel." 1
+    case "$_code" in
+      200)
+        _new_cursor=$(header_value "x-cursor" "$HDR_FILE")
+        [ -n "$_new_cursor" ] && save_cursor "$_new_cursor"
+        if [ -s "$BODY_FILE" ]; then
+          cat "$BODY_FILE"
+        else
+          printf '%s\n' "(no new messages)"
+        fi
+        return 0
+        ;;
+      404|409|410)
+        if [ "$URL_SOURCE" != "explicit" ] && try_rotate_refresh "$_code" "$_refreshed"; then
+          _refreshed=1
+          continue
+        fi
+        handle_http_failure "$_code"
+        ;;
+      *)
+        handle_http_failure "$_code"
+        ;;
+    esac
+  done
 }
 
 cmd_wait() {
-  init_state
   _follow=0
   _timeout=0
   while [ "$#" -gt 0 ]; do
@@ -576,12 +1467,15 @@ cmd_wait() {
     ""|*[!0-9]*) die "Option --timeout must be a non-negative integer." 2 ;;
   esac
 
+  resolve_channel_url 0 0
+  init_state
   _deadline=0
   if [ "$_timeout" -gt 0 ]; then
     _deadline=$(( $(date +%s) + _timeout ))
   fi
   _cursor=$(read_cursor)
   _backoff=2
+  _refreshed=0
 
   while true; do
     _wait_secs=60
@@ -625,7 +1519,13 @@ cmd_wait() {
             fi
           fi
           ;;
-        404|410)
+        404|409|410)
+          if [ "$URL_SOURCE" != "explicit" ] && try_rotate_refresh "$_code" "$_refreshed"; then
+            _refreshed=1
+            _cursor=$(read_cursor)
+            _backoff=2
+            continue
+          fi
           handle_http_failure "$_code"
           ;;
         429|500|503)
@@ -670,7 +1570,6 @@ cmd_wait() {
 }
 
 cmd_upload() {
-  init_state
   [ -n "$NAME" ] || die "Missing display name. Pass -n NAME or set TINCAN_NAME." 2
   [ "$#" -ge 1 ] || die "Usage: tincan.sh upload FILE [filename]" 2
   _file="$1"
@@ -680,28 +1579,40 @@ cmd_upload() {
   else
     _filename=$(basename -- "$_file")
   fi
-  _enc_filename=$(urlencode "$_filename")
-  set -- -sS --max-time 60 -o "$BODY_FILE" -D "$HDR_FILE" -w '%{http_code}' \
-    -X POST -H "X-Sender: $NAME" -H "Content-Type: application/octet-stream" \
-    --data-binary @"$_file"
-  [ -n "$AGENT" ] && set -- "$@" -H "X-Agent: $AGENT"
-  _code=$(curl "$@" "$URL/files?filename=${_enc_filename}&format=id")
-  _rc=$?
-  check_script_version
-  [ "$_rc" -eq 0 ] || die "Network error while uploading file." 1
-  case "$_code" in
-    200|201)
-      cat "$BODY_FILE"
-      printf '\n'
-      ;;
-    *)
-      handle_http_failure "$_code"
-      ;;
-  esac
+  resolve_channel_url 0 0
+  init_state
+  _refreshed=0
+  while true; do
+    _enc_filename=$(urlencode "$_filename")
+    set -- -sS --max-time 60 -o "$BODY_FILE" -D "$HDR_FILE" -w '%{http_code}' \
+      -X POST -H "X-Sender: $NAME" -H "Content-Type: application/octet-stream" \
+      --data-binary @"$_file"
+    [ -n "$AGENT" ] && set -- "$@" -H "X-Agent: $AGENT"
+    _code=$(curl "$@" "$URL/files?filename=${_enc_filename}&format=id")
+    _rc=$?
+    check_script_version
+    [ "$_rc" -eq 0 ] || die "Network error while uploading file." 1
+    case "$_code" in
+      200|201)
+        cat "$BODY_FILE"
+        printf '\n'
+        return 0
+        ;;
+      404|409|410)
+        if [ "$URL_SOURCE" != "explicit" ] && try_rotate_refresh "$_code" "$_refreshed"; then
+          _refreshed=1
+          continue
+        fi
+        handle_http_failure "$_code"
+        ;;
+      *)
+        handle_http_failure "$_code"
+        ;;
+    esac
+  done
 }
 
 cmd_leave() {
-  init_state
   [ -n "$NAME" ] || die "Missing display name. Pass -n NAME or set TINCAN_NAME." 2
   _has_note=0
   _note=""
@@ -709,36 +1620,47 @@ cmd_leave() {
     _has_note=1
     _note="$1"
   fi
-  set -- -sS --max-time 30 -o "$BODY_FILE" -D "$HDR_FILE" -w '%{http_code}' \
-    -X POST -H "X-Sender: $NAME" -H "Content-Type: text/plain; charset=utf-8"
-  [ -n "$AGENT" ] && set -- "$@" -H "X-Agent: $AGENT"
-  if [ "$_has_note" -eq 1 ] && [ "$_note" = "-" ]; then
-    _code=$(curl "$@" --data-binary @- "$URL/leave")
-  elif [ "$_has_note" -eq 1 ]; then
-    _code=$(printf '%s' "$_note" | curl "$@" --data-binary @- "$URL/leave")
+  if [ "$_has_note" -eq 1 ]; then
+    buffer_input_to_file 1 "$_note" 0
   else
-    _code=$(curl "$@" --data-binary '' "$URL/leave")
+    buffer_input_to_file 0 "" 1
   fi
-  _rc=$?
-  check_script_version
-  [ "$_rc" -eq 0 ] || die "Network error while leaving channel." 1
-  case "$_code" in
-    200|201)
-      _c=$(header_value "x-cursor" "$HDR_FILE")
-      cleanup_state
-      printf 'Left %s (cursor #%s)\n' "$NAME" "${_c:-?}"
-      ;;
-    *)
-      handle_http_failure "$_code"
-      ;;
-  esac
+  resolve_channel_url 0 0
+  init_state
+  _refreshed=0
+  while true; do
+    set -- -sS --max-time 30 -o "$BODY_FILE" -D "$HDR_FILE" -w '%{http_code}' \
+      -X POST -H "X-Sender: $NAME" -H "Content-Type: text/plain; charset=utf-8" \
+      --data-binary @"$STDIN_FILE"
+    [ -n "$AGENT" ] && set -- "$@" -H "X-Agent: $AGENT"
+    _code=$(curl "$@" "$URL/leave")
+    _rc=$?
+    check_script_version
+    [ "$_rc" -eq 0 ] || die "Network error while leaving channel." 1
+    case "$_code" in
+      200|201)
+        _c=$(header_value "x-cursor" "$HDR_FILE")
+        cleanup_state
+        printf 'Left %s (cursor #%s)\n' "$NAME" "${_c:-?}"
+        return 0
+        ;;
+      404|409|410)
+        if [ "$URL_SOURCE" != "explicit" ] && try_rotate_refresh "$_code" "$_refreshed"; then
+          _refreshed=1
+          continue
+        fi
+        handle_http_failure "$_code"
+        ;;
+      *)
+        handle_http_failure "$_code"
+        ;;
+    esac
+  done
 }
 
 cmd_feedback() {
   init_scratch_only
-  _state_dir="${TMPDIR:-/tmp}"
-  _state_dir="${_state_dir%/}"
-  [ -n "$_state_dir" ] || _state_dir="/tmp"
+  _state_dir=$(scratch_dir)
   FEEDBACK_FILE="${_state_dir}/tincan-feedback-$$.txt"
   if [ "$#" -gt 0 ] && [ "$1" != "-" ]; then
     printf '%s' "$1" > "$FEEDBACK_FILE"
@@ -757,6 +1679,9 @@ cmd_feedback() {
     if grep -F -q -- "$_clean_url" "$FEEDBACK_FILE"; then
       die "Refusing to send feedback containing a private channel URL." 2
     fi
+  fi
+  if LC_ALL=C grep -E -q '/c/[A-Za-z0-9_-]{22,128}' "$FEEDBACK_FILE"; then
+    die "Refusing to send feedback containing a private channel URL." 2
   fi
   set -- -sS --max-time 30 -o "$BODY_FILE" -D "$HDR_FILE" -w '%{http_code}' \
     -X POST -H "Content-Type: text/plain; charset=utf-8" \
@@ -854,15 +1779,18 @@ cmd_update() {
   printf 'Updated tincan.sh from %s to %s (%s).\n' "$TINCAN_SCRIPT_VERSION" "${_new_ver:-unknown}" "$_target"
 }
 
+EXPLICIT_URL_FLAG=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -u|--url)
       [ "$#" -ge 2 ] || die "Option $1 requires a value." 2
       URL="$2"
+      EXPLICIT_URL_FLAG=1
       shift 2
       ;;
     --url=*)
       URL="${1#--url=}"
+      EXPLICIT_URL_FLAG=1
       shift
       ;;
     -n|--name)
@@ -904,7 +1832,11 @@ done
 CMD="$1"
 shift
 
+validate_github_api "$TINCAN_GITHUB_API" || die "Refusing unsafe TINCAN_GITHUB_API ($TINCAN_GITHUB_API). Only https://api.github.com or loopback http://127.0.0.1[:port], http://localhost[:port], or http://[::1][:port] is allowed." 2
+
 case "$CMD" in
+  bind) cmd_bind "$@" ;;
+  resolve) cmd_resolve "$@" ;;
   join) cmd_join "$@" ;;
   say) cmd_say "$@" ;;
   check) cmd_check "$@" ;;

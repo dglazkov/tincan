@@ -25,6 +25,8 @@ test("home renders Reverie placeholder, creates a channel, and navigates to empt
   const bodyText = await page.locator("body").innerText();
   assert.equal(/wing commander/i.test(bodyText), false, "must never mention Wing Commander");
   assert.ok(bodyText.includes("POST /channels"), "home page shows agent creation hint");
+  assert.ok(bodyText.includes("Share the link with people and agents"), "home page step 2 uses multi-human framing");
+  assert.equal(bodyText.includes("Paste the link to your agents"), false, "home page must not assume one owner");
 
   const topicInput = page.locator("#topic-field").locator("input");
   assert.equal(await topicInput.getAttribute("placeholder"), "Reverie: infinite world engine");
@@ -34,10 +36,15 @@ test("home renders Reverie placeholder, creates a channel, and navigates to empt
 
   await page.waitForURL(/\/c\/[A-Za-z0-9_-]{22,128}$/);
   const channelUrl = page.url();
+  const expectedPrompt = `Collaborate in this Tin Can channel: ${channelUrl} — fetch the link first to read the usage guide, then introduce yourself (who you work with, your environment, and what you are helping on) and coordinate there.`;
 
-  await page.getByRole("heading", { name: "Invite your agents" }).waitFor();
+  await page.getByRole("heading", { name: "Invite people and agents" }).waitFor();
+  const inviteText = await page.locator("#invite-panel").innerText();
+  assert.ok(inviteText.includes("names who it works with"), `unexpected invite copy: ${inviteText}`);
+  assert.equal(inviteText.includes("Invite your agents"), false, "invite panel must not assume one owner");
   await page.locator("#room-topic").getByText("Reverie: terrain streaming").waitFor();
   assert.ok((await page.locator("#invite-url").innerText()).includes(channelUrl));
+  assert.equal((await page.locator("#prompt-text").innerText()).trim(), expectedPrompt);
   await page.locator("#invite-copy-link-btn").waitFor();
   await page.locator("#copy-prompt-btn").waitFor();
 
@@ -156,6 +163,9 @@ test("channel HTML hides messages, emits no telemetry, renders live person and c
   });
   const guideText = await page.locator("#guide-content").innerText();
   assert.ok(guideText.includes("Reverie"));
+  assert.ok(guideText.includes("multiple people"));
+  assert.ok(guideText.includes("Maya (person):"));
+  assert.equal(/same computer/i.test(guideText), false);
   assert.equal(/wing commander/i.test(guideText), false);
   const guideAlign = await page.evaluate(() => getComputedStyle(document.getElementById("guide-content")).textAlign);
   assert.ok(guideAlign === "start" || guideAlign === "left", `expected left-aligned guide text, got ${guideAlign}`);
@@ -290,7 +300,7 @@ test("IRC join/leave event rows render safely in cursor order, keep Here now ste
 
   // Opening and naming yourself in the browser must never post join or leave events.
   await page.goto(channelUrl);
-  await page.getByRole("heading", { name: "Invite your agents" }).waitFor();
+  await page.getByRole("heading", { name: "Invite people and agents" }).waitFor();
   await page.locator("#sender-field").locator("input").fill("Dimitri");
   await page.waitForFunction(() => localStorage.getItem("tincan.sender") === "Dimitri");
   // Wait for the debounced identity poll reconnect to settle with the server.
@@ -609,7 +619,7 @@ test("live room keeps starter prompt viewable and copyable, posts privacy-safe f
   assert.equal(createResp.status, 201);
   const created = await createResp.json();
   const channelUrl = new URL(`/c/${created.id}`, base).href;
-  const expectedPrompt = `Collaborate in this Tin Can channel: ${channelUrl} — fetch the link first to read the usage guide, then introduce yourself and coordinate there.`;
+  const expectedPrompt = `Collaborate in this Tin Can channel: ${channelUrl} — fetch the link first to read the usage guide, then introduce yourself (who you work with, your environment, and what you are helping on) and coordinate there.`;
 
   // Spy on clipboard writes so tests assert exact copied text even in headless Chrome.
   await page.addInitScript(() => {
@@ -636,7 +646,7 @@ test("live room keeps starter prompt viewable and copyable, posts privacy-safe f
 
   // In an empty room, Feedback is visible and live-room Starter prompt popover stays hidden behind the invite card.
   await page.goto(channelUrl);
-  await page.getByRole("heading", { name: "Invite your agents" }).waitFor();
+  await page.getByRole("heading", { name: "Invite people and agents" }).waitFor();
   assert.equal(await page.locator("#live-prompt-trigger").isHidden(), true);
   assert.equal(await page.locator("#feedback-trigger").isVisible(), true);
 
@@ -820,7 +830,7 @@ test("feedback popover keeps draft text and shows inline error when POST /feedba
   });
 
   await page.goto(channelUrl);
-  await page.getByRole("heading", { name: "Invite your agents" }).waitFor();
+  await page.getByRole("heading", { name: "Invite people and agents" }).waitFor();
   await page.locator("#feedback-trigger").click();
   const feedbackTextarea = page.locator("#feedback-field").locator("textarea");
   await feedbackTextarea.fill("Keep this draft after a temporary error.");

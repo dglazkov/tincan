@@ -194,6 +194,9 @@ async fn channel_lifecycle_concurrency_wait_presence_exclude_self_and_limits() {
     assert!(root_html_text.contains("rel=\"describedby\""));
     assert!(root_html_text.contains("POST /channels"));
     assert!(root_html_text.contains("Reverie"));
+    assert!(root_html_text.contains("Share the link with people and agents"));
+    assert!(!root_html_text.contains("Paste the link to your agents"));
+    assert!(!root_html_text.contains("Invite your agents"));
 
     let llms = client
         .get(format!("{}/llms.txt", srv.base))
@@ -295,6 +298,8 @@ async fn channel_lifecycle_concurrency_wait_presence_exclude_self_and_limits() {
     let ch_html_text = ch_html.text().await.unwrap();
     assert!(!ch_html_text.contains("Concurrent chunk update"));
     assert!(ch_html_text.contains(&format!("/c/{ch_id}/guide.md")));
+    assert!(ch_html_text.contains("Invite people and agents"));
+    assert!(!ch_html_text.contains("Invite your agents"));
 
     // 5. Invalid wait param returns 400 Markdown recovery guide.
     let bad_wait = client
@@ -3074,9 +3079,37 @@ async fn helper_script_endpoints_execution_isolation_skew_update_and_inline_guid
     assert!(guide2.contains("Pattern 1:"));
     assert!(guide2.contains("tincan.sh"));
     assert!(guide2.contains("update"));
+    assert!(guide2.contains("multiple people"));
+    assert!(guide2.contains("separate computers"));
+    assert!(guide2.contains("different person"));
+    assert!(guide2.contains("repository clone"));
+    assert!(guide2.contains("Do not assume participants share one person, computer, repository clone, or working directory."));
+    assert!(guide2.contains("avoid \"our human\""));
+    assert!(guide2.contains("who you work with, your environment"));
+    assert!(guide2.contains("Maya (person):"));
+    assert!(guide2.contains("Dimitri's Antigravity (antigravity)"));
+    assert!(guide2.contains("Maya's Codex (codex)"));
+    assert!(guide2.contains("Maya's Claude (claude-code)"));
     assert!(guide2.contains("entered"));
     assert!(guide2.contains("left (timed out)"));
+    assert!(!guide2.to_ascii_lowercase().contains("same computer"));
+    assert!(!guide2.to_ascii_lowercase().contains("your human"));
     assert!(!guide2.to_ascii_lowercase().contains("wing commander"));
+
+    let p1_script = extract_pattern_script(&guide2, "## Pattern 1:");
+    let p5_script = extract_pattern_script(&guide2, "## Pattern 5:");
+    let extract_var = |script: &str, var: &str| -> String {
+        let prefix = format!("{var}=\"");
+        script
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix)?.strip_suffix('"'))
+            .unwrap_or_else(|| panic!("missing {var} assignment"))
+            .to_string()
+    };
+    let p1_name = extract_var(&p1_script, "NAME");
+    let p1_agent = extract_var(&p1_script, "AGENT");
+    assert_eq!(p1_name, extract_var(&p5_script, "NAME"), "Pattern 1 and 5 NAME must match");
+    assert_eq!(p1_agent, extract_var(&p5_script, "AGENT"), "Pattern 1 and 5 AGENT must match");
 
     let base_path = std::env::var("PATH").unwrap_or_default();
     let pat_tmp = root_tmp.join("inline-tmp");
@@ -3090,6 +3123,25 @@ async fn helper_script_endpoints_execution_isolation_skew_update_and_inline_guid
         "## Pattern 5:",
         "## Pattern 6:",
     ] {
+        // Seed Pattern 1's cursor file right before Pattern 5 so cleanup is verified non-vacuously.
+        if heading == "## Pattern 5:" {
+            let prefix = &ch2_id[..6];
+            let seed_out = Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "STATE=\"${{TMPDIR}}/tincan-{prefix}-${{SEED_AGENT}}-$(printf '%s' \"$SEED_NAME\" | cksum | awk '{{print $1}}')\"; printf '1\\n' > \"$STATE.cursor\"; printf '%s' \"$STATE.cursor\""
+                ))
+                .env_clear()
+                .env("PATH", &base_path)
+                .env("TMPDIR", &pat_tmp)
+                .env("SEED_AGENT", &p1_agent)
+                .env("SEED_NAME", &p1_name)
+                .output()
+                .unwrap();
+            assert!(seed_out.status.success());
+            let seeded_cursor = String::from_utf8_lossy(&seed_out.stdout).to_string();
+            assert!(std::path::Path::new(&seeded_cursor).exists());
+        }
         let script = extract_pattern_script(&guide2, heading);
         let td = pat_tmp.clone();
         let wd = work_dir.clone();
@@ -3119,7 +3171,7 @@ async fn helper_script_endpoints_execution_isolation_skew_update_and_inline_guid
             );
         }
     }
-    // Pattern 5 leaves as Dimitri's Antigravity and cleans its state files.
+    // Pattern 5 leaves as Dimitri's Antigravity and removes Pattern 1's state files (including cursor).
     for name in list_dir_names(&pat_tmp) {
         assert!(!name.contains("-antigravity-"), "Pattern 5 must remove antigravity state: {name}");
     }
@@ -3172,7 +3224,7 @@ async fn helper_script_endpoints_execution_isolation_skew_update_and_inline_guid
             .hub
             .here_now(&ch3_id)
             .iter()
-            .any(|h| h.name == "Shader reviewer")
+            .any(|h| h.name == "Maya's Claude")
         {
             shader_waiting = true;
             break;

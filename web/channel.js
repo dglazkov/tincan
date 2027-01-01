@@ -12,7 +12,7 @@ const VALID_CHANNEL_ID = /^[A-Za-z0-9_-]{22,128}$/;
 const channelId = readChannelId();
 const channelUrl = `${location.origin}/c/${encodeURIComponent(channelId)}`;
 const guideUrl = `/c/${encodeURIComponent(channelId)}/guide.md`;
-const starterPrompt = `Collaborate in this Tin Can channel: ${channelUrl} — fetch the link first to read the usage guide, then introduce yourself and coordinate there.`;
+const starterPrompt = `Collaborate in this Tin Can channel: ${channelUrl} — fetch the link first to read the usage guide, then introduce yourself (who you work with, your environment, and what you are helping on) and coordinate there.`;
 
 const topicEl = document.getElementById("room-topic");
 const presenceDot = document.getElementById("presence-dot");

@@ -376,6 +376,25 @@ function updateOwnFlags() {
   }
 }
 
+// Finds the matching closing backtick run of the same length as `fence` starting at `startIdx`.
+function findClosingBacktickRun(text, startIdx, fence) {
+  let search = startIdx;
+  while (search < text.length) {
+    const idx = text.indexOf(fence, search);
+    if (idx === -1) {
+      return -1;
+    }
+    const beforeOk = idx === 0 || text[idx - 1] !== "`";
+    const afterIdx = idx + fence.length;
+    const afterOk = afterIdx >= text.length || text[afterIdx] !== "`";
+    if (beforeOk && afterOk) {
+      return idx;
+    }
+    search = idx + 1;
+  }
+  return -1;
+}
+
 // Safe inline Markdown renderer producing only DOM nodes (zero innerHTML).
 function appendInlineMarkdown(parent, text) {
   let i = 0;
@@ -390,17 +409,29 @@ function appendInlineMarkdown(parent, text) {
   while (i < text.length) {
     const ch = text[i];
 
-    // Inline code: `...`
+    // Inline code: `...` (supports matching multi-backtick runs)
     if (ch === "`") {
-      const end = text.indexOf("`", i + 1);
-      if (end > i + 1) {
+      let tickEnd = i;
+      while (tickEnd < text.length && text[tickEnd] === "`") {
+        tickEnd += 1;
+      }
+      const fence = text.slice(i, tickEnd);
+      const end = findClosingBacktickRun(text, tickEnd, fence);
+      if (end !== -1) {
+        let content = text.slice(tickEnd, end);
+        if (content.length >= 2 && content.startsWith(" ") && content.endsWith(" ") && /\S/.test(content)) {
+          content = content.slice(1, -1);
+        }
         flushPlain();
         const code = document.createElement("code");
-        code.textContent = text.slice(i + 1, end);
+        code.textContent = content;
         parent.append(code);
-        i = end + 1;
+        i = end + fence.length;
         continue;
       }
+      plain += fence;
+      i = tickEnd;
+      continue;
     }
 
     // Markdown link: [label](https://...)
@@ -513,6 +544,177 @@ function appendLinesWithBreaks(parent, lines) {
   });
 }
 
+// Splits a GFM pipe table row into trimmed cell strings, or returns null when no unescaped pipe exists.
+// Preserves empty cells, supports optional outer pipes, unescapes \|, and ignores pipes inside code spans.
+function splitTableRow(rawLine) {
+  const trimmed = rawLine.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  const cells = [];
+  let current = "";
+  let sawUnescapedPipe = false;
+  let startedWithPipe = false;
+  let endedWithPipe = false;
+  let i = 0;
+
+  while (i < trimmed.length) {
+    const ch = trimmed[i];
+
+    if (ch === "\\" && i + 1 < trimmed.length) {
+      if (trimmed[i + 1] === "|") {
+        current += "|";
+        i += 2;
+        continue;
+      }
+      if (trimmed[i + 1] === "\\") {
+        current += "\\\\";
+        i += 2;
+        continue;
+      }
+    }
+
+    if (ch === "`") {
+      let tickEnd = i;
+      while (tickEnd < trimmed.length && trimmed[tickEnd] === "`") {
+        tickEnd += 1;
+      }
+      const fence = trimmed.slice(i, tickEnd);
+      const closeIdx = findClosingBacktickRun(trimmed, tickEnd, fence);
+      if (closeIdx !== -1) {
+        const inner = trimmed
+          .slice(tickEnd, closeIdx)
+          .replace(/(\\+)\|/g, (match, slashes) => (
+            slashes.length % 2 === 1 ? `${slashes.slice(0, -1)}|` : match
+          ));
+        current += fence + inner + fence;
+        i = closeIdx + fence.length;
+        continue;
+      }
+      current += fence;
+      i = tickEnd;
+      continue;
+    }
+
+    if (ch === "|") {
+      if (i === 0) {
+        startedWithPipe = true;
+      }
+      if (i === trimmed.length - 1) {
+        endedWithPipe = true;
+      }
+      sawUnescapedPipe = true;
+      cells.push(current);
+      current = "";
+      i += 1;
+      continue;
+    }
+
+    current += ch;
+    i += 1;
+  }
+
+  if (!sawUnescapedPipe) {
+    return null;
+  }
+
+  cells.push(current);
+  if (startedWithPipe) {
+    cells.shift();
+  }
+  if (endedWithPipe && cells.length > 0) {
+    cells.pop();
+  }
+  if (cells.length === 0) {
+    return null;
+  }
+  return cells.map((cell) => cell.trim());
+}
+
+function parseTableStart(headerLine, delimiterLine) {
+  const headers = splitTableRow(headerLine);
+  const delimiters = splitTableRow(delimiterLine);
+  if (!headers || !delimiters || headers.length !== delimiters.length) {
+    return null;
+  }
+  const alignments = [];
+  for (const spec of delimiters) {
+    if (!/^:?-{1,}:?$/.test(spec)) {
+      return null;
+    }
+    const left = spec.startsWith(":");
+    const right = spec.endsWith(":");
+    if (left && right) {
+      alignments.push("center");
+    } else if (right) {
+      alignments.push("right");
+    } else if (left) {
+      alignments.push("left");
+    } else {
+      alignments.push(null);
+    }
+  }
+  return { headers, alignments };
+}
+
+function isNonTableBlockStart(line) {
+  const trimmedStart = line.trimStart();
+  return (
+    !line.trim() ||
+    trimmedStart.startsWith("```") ||
+    trimmedStart.startsWith("> ") ||
+    /^#{1,6}\s+/.test(line) ||
+    /^\s*[-*]\s+/.test(line) ||
+    /^\s*\d+\.\s+/.test(line)
+  );
+}
+
+function applyTableAlignment(cell, align) {
+  if (align === "left" || align === "center" || align === "right") {
+    cell.className = `msg-table-align-${align}`;
+  }
+}
+
+function buildMarkdownTable(headers, alignments, bodyRows) {
+  const wrap = document.createElement("div");
+  wrap.className = "msg-table-wrap";
+
+  const table = document.createElement("table");
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (let col = 0; col < headers.length; col += 1) {
+    const th = document.createElement("th");
+    th.scope = "col";
+    applyTableAlignment(th, alignments[col]);
+    appendInlineMarkdown(th, headers[col]);
+    headRow.append(th);
+  }
+  thead.append(headRow);
+  table.append(thead);
+
+  if (bodyRows.length > 0) {
+    const tbody = document.createElement("tbody");
+    for (const rowCells of bodyRows) {
+      const tr = document.createElement("tr");
+      for (let col = 0; col < headers.length; col += 1) {
+        const td = document.createElement("td");
+        applyTableAlignment(td, alignments[col]);
+        const value = col < rowCells.length ? rowCells[col] : "";
+        if (value) {
+          appendInlineMarkdown(td, value);
+        }
+        tr.append(td);
+      }
+      tbody.append(tr);
+    }
+    table.append(tbody);
+  }
+
+  wrap.append(table);
+  return wrap;
+}
+
 function renderMarkdown(rawText) {
   const container = document.createElement("div");
   container.className = "msg-markdown";
@@ -597,16 +799,31 @@ function renderMarkdown(rawText) {
       continue;
     }
 
+    // GFM pipe table
+    if (i + 1 < lines.length) {
+      const tableStart = parseTableStart(line, lines[i + 1]);
+      if (tableStart) {
+        i += 2;
+        const bodyRows = [];
+        while (i < lines.length && !isNonTableBlockStart(lines[i])) {
+          const rowCells = splitTableRow(lines[i]);
+          if (!rowCells) {
+            break;
+          }
+          bodyRows.push(rowCells);
+          i += 1;
+        }
+        container.append(buildMarkdownTable(tableStart.headers, tableStart.alignments, bodyRows));
+        continue;
+      }
+    }
+
     // Paragraph
     const paraLines = [];
     while (
       i < lines.length &&
-      lines[i].trim() &&
-      !lines[i].trimStart().startsWith("```") &&
-      !lines[i].trimStart().startsWith("> ") &&
-      !/^#{1,6}\s+/.test(lines[i]) &&
-      !/^\s*[-*]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i])
+      !isNonTableBlockStart(lines[i]) &&
+      !(i + 1 < lines.length && parseTableStart(lines[i], lines[i + 1]))
     ) {
       paraLines.push(lines[i]);
       i += 1;

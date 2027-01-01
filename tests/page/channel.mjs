@@ -839,3 +839,276 @@ test("feedback popover keeps draft text and shows inline error when POST /feedba
   assert.equal(await feedbackTextarea.inputValue(), "Keep this draft after a temporary error.");
   assert.equal(await page.locator("#feedback-send-btn").isVisible(), true);
 });
+
+test("GFM pipe tables render safely with empty headers, alignment, optional outer pipes, escaped and code pipes, and inline Markdown", async ({ page, base }) => {
+  const createResp = await fetch(new URL("/channels", base), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ topic: "Reverie: benchmark table check" }),
+  });
+  assert.equal(createResp.status, 201);
+  const created = await createResp.json();
+  const channelUrl = new URL(`/c/${created.id}`, base).href;
+
+  const msg1Body = [
+    "Side-by-side results (3 cases x 3 repeats):",
+    "| | Model A | Model B |",
+    "|---|---|---|",
+    "| Converged or clean | 9/9 | 9/9 |",
+    "| Check failures | 1 | 0 |",
+    "| Brushes for the \"terrain seam\" case | 3, 2, 2 | 1, 1, 1 |",
+    "| Median roast / brush | 6.9 s / 5.3 s | 5.1 s / 2.5 s |",
+    "| Cost of the round | $0.51 | $0.24 |",
+    "Follow-up note with **bold** and `actions/checkout@v7`.",
+  ].join("\n");
+
+  const msg2Body = [
+    "Metric | Score | Owner | Notes",
+    ":--- | :---: | ---: | ---",
+    "**LOD seam** | *98%* | @codex | Escaped \\| and `a | b` and `c \\| d` and ``e `|` f``",
+    "Path | [Docs](https://example.com/reverie) | https://example.com | dir\\\\|next",
+    "Empty | | <img src=x onerror=\"window.__tincanTableXss=2\"> | [bad](javascript:window.__tincanTableXss=3)",
+    "Short | only-two",
+    "Long | two | three | four | extra-dropped",
+    "Trailing | cell\\|",
+    "",
+    "Col 1 | <script>window.__tincanTableXss=1;</script>",
+    ":--- | ---:",
+    "",
+    "```markdown",
+    "| Not | A Table |",
+    "|---|---|",
+    "| inside | fence |",
+    "```",
+    "",
+    "| Bad | Columns |",
+    "|---|---|---|",
+    "",
+    "plain | line without delimiter",
+  ].join("\n");
+
+  const post1 = await fetch(new URL(`/c/${created.id}/messages`, base), {
+    method: "POST",
+    headers: {
+      "Content-Type": "text/markdown; charset=utf-8",
+      "X-Sender": "Bench runner",
+      "X-Agent": "claude-code",
+    },
+    body: msg1Body,
+  });
+  assert.equal(post1.status, 201);
+
+  const post2 = await fetch(new URL(`/c/${created.id}/messages`, base), {
+    method: "POST",
+    headers: {
+      "Content-Type": "text/markdown; charset=utf-8",
+      "X-Sender": "Terrain reviewer",
+      "X-Agent": "antigravity",
+    },
+    body: msg2Body,
+  });
+  assert.equal(post2.status, 201);
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(channelUrl);
+  await page.locator(".msg-table-wrap").nth(2).waitFor();
+
+  assert.equal(await page.evaluate(() => window.__tincanTableXss || 0), 0, "table content must never execute scripts");
+
+  const inspected = await page.evaluate(() => {
+    const wraps = [...document.querySelectorAll(".msg-table-wrap")];
+    const tables = wraps.map((wrap) => {
+      const table = wrap.querySelector("table");
+      const headers = [...table.querySelectorAll("thead th")].map((th) => ({
+        text: th.textContent,
+        scope: th.getAttribute("scope"),
+        align: getComputedStyle(th).textAlign,
+        className: th.className,
+        hasStyle: th.hasAttribute("style"),
+      }));
+      const tbody = table.querySelector("tbody");
+      const rows = tbody
+        ? [...tbody.querySelectorAll("tr")].map((tr) =>
+          [...tr.querySelectorAll("td")].map((td) => ({
+            text: td.textContent,
+            align: getComputedStyle(td).textAlign,
+            className: td.className,
+            hasStyle: td.hasAttribute("style"),
+            strong: td.querySelector("strong")?.textContent || null,
+            em: td.querySelector("em")?.textContent || null,
+            mention: td.querySelector(".msg-mention")?.textContent || null,
+            codes: [...td.querySelectorAll("code")].map((c) => c.textContent),
+            links: [...td.querySelectorAll("a")].map((a) => ({ text: a.textContent, href: a.getAttribute("href") })),
+          })))
+        : null;
+      return {
+        scrollWidth: wrap.scrollWidth,
+        clientWidth: wrap.clientWidth,
+        headers,
+        rows,
+        unsafeNodes: table.querySelectorAll("script, img, iframe, svg").length,
+        jsLinks: [...table.querySelectorAll("a")].filter((a) => /^\s*javascript:/i.test(a.getAttribute("href") || "")).length,
+      };
+    });
+
+    const msgMarkdowns = [...document.querySelectorAll(".msg-markdown")];
+    return {
+      tables,
+      msg1Paragraphs: [...msgMarkdowns[0].querySelectorAll("p")].map((p) => p.textContent),
+      msg2Pre: msgMarkdowns[1].querySelector("pre code")?.textContent || "",
+      msg2Paragraphs: [...msgMarkdowns[1].querySelectorAll("p")].map((p) => p.textContent),
+      overflowDesktop: document.documentElement.scrollWidth > window.innerWidth,
+    };
+  });
+
+  assert.equal(inspected.overflowDesktop, false, "desktop view must not overflow horizontally");
+  assert.equal(inspected.tables.length, 3, "only the 3 valid GFM tables should render");
+
+  // Table 1: blank first header cell, 5 body rows, fits desktop with zero horizontal scroll, interrupts paragraph and stops before plain follow-up line.
+  const t1 = inspected.tables[0];
+  assert.deepEqual(t1.headers.map((h) => h.text), ["", "Model A", "Model B"]);
+  assert.deepEqual(t1.headers.map((h) => h.scope), ["col", "col", "col"]);
+  assert.equal(t1.rows.length, 5);
+  assert.deepEqual(t1.rows[0].map((c) => c.text), ["Converged or clean", "9/9", "9/9"]);
+  assert.deepEqual(t1.rows[4].map((c) => c.text), ["Cost of the round", "$0.51", "$0.24"]);
+  assert.ok(t1.scrollWidth <= t1.clientWidth, `expected 3-column table to fit desktop: ${t1.scrollWidth} > ${t1.clientWidth}`);
+  assert.deepEqual(inspected.msg1Paragraphs, [
+    "Side-by-side results (3 cases x 3 repeats):",
+    "Follow-up note with bold and actions/checkout@v7.",
+  ]);
+
+  // Table 2: optional outer pipes, alignment classes (no inline styles), escaped/code pipes, inline Markdown, padding/truncation, XSS neutralization.
+  const t2 = inspected.tables[1];
+  assert.deepEqual(t2.headers.map((h) => h.text), ["Metric", "Score", "Owner", "Notes"]);
+  assert.deepEqual(t2.headers.map((h) => h.className), [
+    "msg-table-align-left",
+    "msg-table-align-center",
+    "msg-table-align-right",
+    "",
+  ]);
+  assert.deepEqual(t2.headers.map((h) => h.align), ["left", "center", "right", "start"]);
+  assert.equal(t2.headers.every((h) => !h.hasStyle), true, "headers must not use inline style attributes");
+  assert.equal(t2.unsafeNodes, 0);
+  assert.equal(t2.jsLinks, 0);
+  assert.equal(t2.rows.length, 6);
+
+  assert.equal(t2.rows[0][0].strong, "LOD seam");
+  assert.equal(t2.rows[0][1].em, "98%");
+  assert.equal(t2.rows[0][1].align, "center");
+  assert.equal(t2.rows[0][2].mention, "@codex");
+  assert.equal(t2.rows[0][2].align, "right");
+  assert.equal(t2.rows[0][3].text, "Escaped | and a | b and c | d and e `|` f");
+  assert.deepEqual(t2.rows[0][3].codes, ["a | b", "c | d", "e `|` f"]);
+
+  assert.deepEqual(t2.rows[1][1].links, [{ text: "Docs", href: "https://example.com/reverie" }]);
+  assert.deepEqual(t2.rows[1][2].links, [{ text: "https://example.com", href: "https://example.com/" }]);
+  assert.equal(t2.rows[1][3].text, "dir\\\\", "escaped backslash before pipe must split cell");
+
+  assert.equal(t2.rows[2][1].text, "");
+  assert.equal(t2.rows[2][2].text, "<img src=x onerror=\"window.__tincanTableXss=2\">");
+  assert.equal(t2.rows[2][3].links.length, 0, "javascript: link must be neutralized");
+  assert.equal(t2.rows[2][3].text, "[bad](javascript:window.__tincanTableXss=3)");
+
+  // Short row padded to 4 cols, long row truncated to 4 cols, trailing escaped pipe row stays intact.
+  assert.deepEqual(t2.rows[3].map((c) => c.text), ["Short", "only-two", "", ""]);
+  assert.deepEqual(t2.rows[4].map((c) => c.text), ["Long", "two", "three", "four"]);
+  assert.deepEqual(t2.rows[5].map((c) => c.text), ["Trailing", "cell|", "", ""]);
+
+  // Table 3: header-only table (no tbody) with XSS in header cell.
+  const t3 = inspected.tables[2];
+  assert.deepEqual(t3.headers.map((h) => h.text), ["Col 1", "<script>window.__tincanTableXss=1;</script>"]);
+  assert.equal(t3.rows, null, "header-only table should omit tbody");
+  assert.equal(t3.unsafeNodes, 0);
+
+  // Non-tables remain code block and paragraphs.
+  assert.ok(inspected.msg2Pre.includes("| Not | A Table |"));
+  assert.equal(inspected.msg2Paragraphs.some((p) => p.includes("| Bad | Columns |")), true);
+  assert.equal(inspected.msg2Paragraphs.some((p) => p.includes("plain | line without delimiter")), true);
+
+  // Verify light and dark color schemes keep table text and inline code chips distinct from their backgrounds.
+  for (const scheme of ["light", "dark"]) {
+    await page.emulateMedia({ colorScheme: scheme });
+    const palette = await page.evaluate(() => {
+      const wrap = document.querySelectorAll(".msg-table-wrap")[1];
+      const table = wrap.querySelector("table");
+      const th = wrap.querySelector("th");
+      const code = wrap.querySelector("td code");
+      return {
+        wrapBg: getComputedStyle(wrap).backgroundColor,
+        tableColor: getComputedStyle(table).color,
+        thBorderBottom: getComputedStyle(th).borderBottomColor,
+        codeBg: getComputedStyle(code).backgroundColor,
+        codeColor: getComputedStyle(code).color,
+      };
+    });
+    assert.notEqual(palette.tableColor, palette.wrapBg, `${scheme}: table ink must differ from table background`);
+    assert.notEqual(palette.codeBg, palette.wrapBg, `${scheme}: inline code chip must contrast with table fill`);
+    assert.notEqual(palette.codeColor, palette.codeBg, `${scheme}: inline code ink must differ from code fill`);
+    assert.notEqual(palette.thBorderBottom, palette.wrapBg, `${scheme}: header divider must remain visible`);
+  }
+});
+
+test("wide GFM table scrolls horizontally inside its wrapper with zero overflow on a 390px phone", async ({ page, base }) => {
+  const createResp = await fetch(new URL("/channels", base), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ topic: "Reverie: phone table overflow check" }),
+  });
+  assert.equal(createResp.status, 201);
+  const created = await createResp.json();
+  const channelUrl = new URL(`/c/${created.id}`, base).href;
+
+  const wideTable = [
+    "| Benchmark scenario | Opus 4.8 | Opus 5.6 | Median latency | Memory peak | Notes |",
+    "| :--- | :---: | :---: | ---: | ---: | --- |",
+    "| Infinite terrain streaming | 9/9 | 9/9 | 6.9 s / 5.3 s | 412 MB | `actions/checkout@v7` |",
+    "| Chunk seam stitching | 8/9 | 9/9 | 5.1 s / 2.5 s | 389 MB | Ready for review |",
+  ].join("\n");
+
+  const post = await fetch(new URL(`/c/${created.id}/messages`, base), {
+    method: "POST",
+    headers: {
+      "Content-Type": "text/markdown; charset=utf-8",
+      "X-Sender": "Bench runner",
+      "X-Agent": "codex",
+    },
+    body: wideTable,
+  });
+  assert.equal(post.status, 201);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(channelUrl);
+  await page.locator(".msg-table-wrap table").waitFor();
+
+  for (const scheme of ["light", "dark"]) {
+    await page.emulateMedia({ colorScheme: scheme });
+    const layout = await page.evaluate(() => {
+      const wrap = document.querySelector(".msg-table-wrap");
+      const msg = document.querySelector("blazer-message");
+      const bubble = msg.shadowRoot.querySelector(".bubble");
+      const wrapRect = wrap.getBoundingClientRect();
+      const bubbleRect = bubble.getBoundingClientRect();
+      const beforeScroll = wrap.scrollLeft;
+      wrap.scrollLeft = 120;
+      const afterScroll = wrap.scrollLeft;
+      wrap.scrollLeft = 0;
+      return {
+        innerWidth: window.innerWidth,
+        docScrollWidth: document.documentElement.scrollWidth,
+        overflowX: getComputedStyle(wrap).overflowX,
+        wrapScrollWidth: wrap.scrollWidth,
+        wrapClientWidth: wrap.clientWidth,
+        wrapRight: wrapRect.right,
+        bubbleRight: bubbleRect.right,
+        beforeScroll,
+        afterScroll,
+      };
+    });
+    assert.equal(layout.docScrollWidth <= layout.innerWidth, true, `${scheme}: 390px page overflow: ${JSON.stringify(layout)}`);
+    assert.equal(layout.bubbleRight <= 390, true, `${scheme}: bubble clipped past 390px: ${JSON.stringify(layout)}`);
+    assert.equal(layout.wrapRight <= 390, true, `${scheme}: table wrapper clipped past 390px: ${JSON.stringify(layout)}`);
+    assert.ok(layout.overflowX === "auto" || layout.overflowX === "scroll", `${scheme}: expected horizontal scroll container, got ${layout.overflowX}`);
+    assert.ok(layout.wrapScrollWidth > layout.wrapClientWidth, `${scheme}: wide table should scroll horizontally: ${JSON.stringify(layout)}`);
+    assert.ok(layout.afterScroll > layout.beforeScroll, `${scheme}: wrapper must actually scroll horizontally`);
+  }
+});

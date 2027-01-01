@@ -1,5 +1,5 @@
 {
   "products": [
-    { "id": "home", "name": "Hello", "page": "/", "signin": false, "log": true }
+    { "id": "home", "name": "Tin Can", "page": "/", "signin": false, "log": true, "held": ["name"] }
   ]
 }

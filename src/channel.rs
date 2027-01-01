@@ -2,9 +2,10 @@
 //! bounded sweeper, root/channel guide negotiation, and guarded `POST /feedback`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::Write;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::{to_bytes, Body};
@@ -19,6 +20,7 @@ use tower_service::Service;
 
 use crate::errors::{
     apply_security_headers, header_host, html_error, markdown_error, request_origin, wants_html,
+    DEFAULT_ORIGIN,
 };
 use crate::files::{attachment_response, format_byte_size};
 use crate::guides::{
@@ -63,6 +65,7 @@ pub struct AppState {
     sweep_interval: Duration,
     pub feedback_router: Router,
     pub home_html: Bytes,
+    home_html_packed: Arc<OnceLock<PackedText>>,
 }
 
 impl AppState {
@@ -88,6 +91,7 @@ impl AppState {
             sweep_interval: DEFAULT_SWEEP_INTERVAL,
             feedback_router,
             home_html,
+            home_html_packed: Arc::new(OnceLock::new()),
         }
     }
 
@@ -795,58 +799,222 @@ pub(crate) fn socket_addr_from(req: &Request) -> Option<SocketAddr> {
         .map(|ConnectInfo(addr)| *addr)
 }
 
-/// `GET /` — negotiates Markdown guide (default / non-HTML) vs HTML home page (`Vary: Accept`).
-pub async fn root_handler(State(state): State<AppState>, req: Request) -> Response<Body> {
-    let origin = request_origin(req.headers());
-    let links = link_header_value("/llms.txt");
-    if wants_html(req.headers()) {
-        let mut resp = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-            .header(header::VARY, "Accept")
-            .header(header::LINK, links)
-            .header(header::CACHE_CONTROL, "public, max-age=300")
-            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-            .body(Body::from(state.home_html.clone()))
-            .expect("home html response");
-        if req.method() == Method::HEAD {
-            *resp.body_mut() = Body::empty();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContentEncoding {
+    Br,
+    Gzip,
+}
+
+impl ContentEncoding {
+    fn header_value(self) -> &'static str {
+        match self {
+            ContentEncoding::Br => "br",
+            ContentEncoding::Gzip => "gzip",
         }
-        return resp;
+    }
+}
+
+struct PackedText {
+    identity: Bytes,
+    br: Option<Bytes>,
+    gzip: Option<Bytes>,
+}
+
+impl PackedText {
+    fn new_best(identity: Bytes) -> Self {
+        let br = {
+            let compressed = brotli_compress(&identity, 11);
+            (compressed.len() < identity.len()).then(|| Bytes::from(compressed))
+        };
+        let gzip = {
+            let compressed = gzip_compress(&identity, flate2::Compression::best());
+            (compressed.len() < identity.len()).then(|| Bytes::from(compressed))
+        };
+        Self {
+            identity,
+            br,
+            gzip,
+        }
     }
 
-    let body = root_markdown(&origin);
-    let mut resp = Response::builder()
+    fn select(&self, accepted: &[ContentEncoding]) -> (Option<ContentEncoding>, Bytes) {
+        for &enc in accepted {
+            let body = match enc {
+                ContentEncoding::Br => self.br.as_ref(),
+                ContentEncoding::Gzip => self.gzip.as_ref(),
+            };
+            if let Some(bytes) = body {
+                return (Some(enc), bytes.clone());
+            }
+        }
+        (None, self.identity.clone())
+    }
+}
+
+fn brotli_compress(body: &[u8], quality: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut writer = brotli::CompressorWriter::new(&mut out, 4096, quality, 22);
+        writer.write_all(body).expect("brotli compress to Vec");
+    }
+    out
+}
+
+fn gzip_compress(body: &[u8], level: flate2::Compression) -> Vec<u8> {
+    let mut writer = flate2::write::GzEncoder::new(Vec::new(), level);
+    writer.write_all(body).expect("gzip compress to Vec");
+    writer.finish().expect("gzip finish")
+}
+
+/// Parses `Accept-Encoding` and returns supported encodings (`br`, `gzip`) with `q > 0`
+/// ordered by descending quality, preferring `br` on ties.
+fn accepted_encodings(headers: &HeaderMap) -> Vec<ContentEncoding> {
+    let mut br_q: f32 = 0.0;
+    let mut gzip_q: f32 = 0.0;
+    for value in headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for part in raw.split(',') {
+            let mut segments = part.split(';');
+            let coding = segments.next().unwrap_or("").trim().to_ascii_lowercase();
+            let mut q: f32 = 1.0;
+            for param in segments {
+                if let Some((k, v)) = param.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("q") {
+                        q = match v.trim().parse::<f32>() {
+                            Ok(n) if n.is_finite() && (0.0..=1.0).contains(&n) => n,
+                            _ => 0.0,
+                        };
+                    }
+                }
+            }
+            if q <= 0.0 {
+                continue;
+            }
+            match coding.as_str() {
+                "br" => br_q = br_q.max(q),
+                "gzip" => gzip_q = gzip_q.max(q),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(2);
+    if br_q > 0.0 && gzip_q > 0.0 {
+        if gzip_q > br_q {
+            out.push(ContentEncoding::Gzip);
+            out.push(ContentEncoding::Br);
+        } else {
+            out.push(ContentEncoding::Br);
+            out.push(ContentEncoding::Gzip);
+        }
+    } else if br_q > 0.0 {
+        out.push(ContentEncoding::Br);
+    } else if gzip_q > 0.0 {
+        out.push(ContentEncoding::Gzip);
+    }
+    out
+}
+
+fn encode_root_markdown(origin: &str, accepted: &[ContentEncoding]) -> (Option<ContentEncoding>, Bytes) {
+    if accepted.is_empty() {
+        return (None, Bytes::from(root_markdown(origin)));
+    }
+    if origin == DEFAULT_ORIGIN {
+        static DEFAULT_ROOT_MD: OnceLock<PackedText> = OnceLock::new();
+        let packed = DEFAULT_ROOT_MD
+            .get_or_init(|| PackedText::new_best(Bytes::from(root_markdown(DEFAULT_ORIGIN))));
+        return packed.select(accepted);
+    }
+    let identity = Bytes::from(root_markdown(origin));
+    let enc = accepted[0];
+    let compressed = match enc {
+        ContentEncoding::Br => brotli_compress(&identity, 4),
+        ContentEncoding::Gzip => gzip_compress(&identity, flate2::Compression::default()),
+    };
+    if compressed.len() < identity.len() {
+        (Some(enc), Bytes::from(compressed))
+    } else {
+        (None, identity)
+    }
+}
+
+fn encoded_guide_response(
+    method: &Method,
+    content_type: &'static str,
+    vary: &'static str,
+    links: String,
+    encoding: Option<ContentEncoding>,
+    body: Bytes,
+) -> Response<Body> {
+    let content_length = body.len();
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
-        .header(header::VARY, "Accept")
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::VARY, vary)
         .header(header::LINK, links)
         .header(header::CACHE_CONTROL, "public, max-age=300")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(Body::from(body))
-        .expect("root markdown response");
-    if req.method() == Method::HEAD {
-        *resp.body_mut() = Body::empty();
+        .header(header::CONTENT_LENGTH, content_length);
+    if let Some(enc) = encoding {
+        builder = builder.header(header::CONTENT_ENCODING, enc.header_value());
     }
-    resp
+    let body = if method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(body)
+    };
+    builder.body(body).expect("guide response")
+}
+
+/// `GET /` — negotiates Markdown guide (default / non-HTML) vs HTML home page (`Vary: Accept, Accept-Encoding`).
+pub async fn root_handler(State(state): State<AppState>, req: Request) -> Response<Body> {
+    let origin = request_origin(req.headers());
+    let links = link_header_value("/llms.txt");
+    let accepted = accepted_encodings(req.headers());
+    if wants_html(req.headers()) {
+        let (encoding, body) = if accepted.is_empty() {
+            (None, state.home_html.clone())
+        } else {
+            state
+                .home_html_packed
+                .get_or_init(|| PackedText::new_best(state.home_html.clone()))
+                .select(&accepted)
+        };
+        return encoded_guide_response(
+            req.method(),
+            "text/html; charset=utf-8",
+            "Accept, Accept-Encoding",
+            links,
+            encoding,
+            body,
+        );
+    }
+
+    let (encoding, body) = encode_root_markdown(&origin, &accepted);
+    encoded_guide_response(
+        req.method(),
+        "text/markdown; charset=utf-8",
+        "Accept, Accept-Encoding",
+        links,
+        encoding,
+        body,
+    )
 }
 
 /// `GET /llms.txt` — always returns the root Markdown guide.
 pub async fn llms_txt_handler(req: Request) -> Response<Body> {
     let origin = request_origin(req.headers());
-    let body = root_markdown(&origin);
-    let mut resp = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
-        .header(header::LINK, link_header_value("/llms.txt"))
-        .header(header::CACHE_CONTROL, "public, max-age=300")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(Body::from(body))
-        .expect("llms.txt response");
-    if req.method() == Method::HEAD {
-        *resp.body_mut() = Body::empty();
-    }
-    resp
+    let accepted = accepted_encodings(req.headers());
+    let (encoding, body) = encode_root_markdown(&origin, &accepted);
+    encoded_guide_response(
+        req.method(),
+        "text/markdown; charset=utf-8",
+        "Accept-Encoding",
+        link_header_value("/llms.txt"),
+        encoding,
+        body,
+    )
 }
 
 /// `POST /channels` — creates a new channel with optional `{"topic": "..."}` (max 200 chars).

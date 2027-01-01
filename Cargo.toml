@@ -10,7 +10,9 @@ publish = false
 [dependencies]
 auth = { workspace = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+brotli = "8"
 bytes = "1"
+flate2 = "1"
 form_urlencoded = "1"
 load = { workspace = true }
 percent-encoding = "2"

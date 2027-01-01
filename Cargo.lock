@@ -29,7 +29,9 @@ version = "0.1.0"
 dependencies = [
  "auth",
  "axum",
+ "brotli",
  "bytes",
+ "flate2",
  "form_urlencoded",
  "load",
  "percent-encoding",

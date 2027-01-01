@@ -8,7 +8,7 @@ use axum::middleware::Next;
 use percent_encoding::percent_decode_str;
 use serde_json::Value;
 
-const DEFAULT_ORIGIN: &str = "https://tincan.lab.glazkov.ai";
+pub(crate) const DEFAULT_ORIGIN: &str = "https://tincan.lab.glazkov.ai";
 const MAX_ERROR_BODY_READ: usize = 4096;
 
 /// Marker extension placed on responses that are already formatted as a recovery guide.

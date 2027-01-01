@@ -166,7 +166,10 @@ async fn channel_lifecycle_concurrency_wait_presence_exclude_self_and_limits() {
         .to_str()
         .unwrap()
         .contains("text/markdown"));
-    assert_eq!(root_md.headers().get("vary").unwrap(), "Accept");
+    assert_eq!(
+        root_md.headers().get("vary").unwrap(),
+        "Accept, Accept-Encoding"
+    );
     let link_hdr = root_md.headers().get("link").unwrap().to_str().unwrap();
     assert!(link_hdr.contains("rel=\"describedby\""));
     assert!(link_hdr.contains("rel=\"alternate\""));
@@ -4673,4 +4676,175 @@ async fn github_side_channel_bind_discovery_cache_fallback_rotation_and_guards()
         *seen_auth.lock().unwrap()
     );
     let _ = std::fs::remove_dir_all(&root_tmp);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn root_and_llms_negotiate_brotli_and_gzip_within_wire_budget() {
+    use std::io::Read;
+
+    let emu = EmulatorGuard::start("tincan-cargo-encoding");
+    let (state, products, site) = make_server_state(&emu);
+    let srv = start_router(build_router(state, products, site)).await;
+    let client = reqwest::Client::new();
+
+    let decode_br = |bytes: &[u8]| -> String {
+        let mut out = Vec::new();
+        brotli::BrotliDecompress(&mut std::io::Cursor::new(bytes), &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let decode_gz = |bytes: &[u8]| -> String {
+        let mut out = String::new();
+        flate2::read::GzDecoder::new(bytes)
+            .read_to_string(&mut out)
+            .unwrap();
+        out
+    };
+
+    let expected_local_md = crate::guides::root_markdown(&srv.base);
+    let expected_default_md = crate::guides::root_markdown(crate::errors::DEFAULT_ORIGIN);
+    let expected_html = crate::guides::home_html();
+
+    // 1. Default origin (`https://tincan.lab.glazkov.ai`) uses cached best brotli (< 2309 B wire).
+    let prod_br = client
+        .get(&srv.base)
+        .header("x-forwarded-host", "tincan.lab.glazkov.ai")
+        .header("x-forwarded-proto", "https")
+        .header("accept-encoding", "br, gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prod_br.status(), 200);
+    assert_eq!(prod_br.headers().get("content-encoding").unwrap(), "br");
+    assert_eq!(
+        prod_br.headers().get("vary").unwrap(),
+        "Accept, Accept-Encoding"
+    );
+    let prod_br_len: usize = prod_br
+        .headers()
+        .get("content-length")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let prod_br_body = prod_br.bytes().await.unwrap();
+    assert_eq!(prod_br_body.len(), prod_br_len);
+    assert!(
+        prod_br_body.len() < 1700,
+        "expected cached best brotli under 1700 B so headers+body stay well under 2309 B, got {} B",
+        prod_br_body.len()
+    );
+    assert_eq!(decode_br(&prod_br_body), expected_default_md);
+
+    // 2. Local origin Markdown: br, gzip, q-weight preference, q=0 opt-out, HEAD.
+    let local_br = client
+        .get(&srv.base)
+        .header("accept-encoding", "br, gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(local_br.status(), 200);
+    assert_eq!(local_br.headers().get("content-encoding").unwrap(), "br");
+    assert_eq!(
+        local_br.headers().get("vary").unwrap(),
+        "Accept, Accept-Encoding"
+    );
+    let local_br_body = local_br.bytes().await.unwrap();
+    assert!(local_br_body.len() < expected_local_md.len());
+    assert_eq!(decode_br(&local_br_body), expected_local_md);
+
+    let local_gz = client
+        .get(&srv.base)
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(local_gz.headers().get("content-encoding").unwrap(), "gzip");
+    assert_eq!(decode_gz(&local_gz.bytes().await.unwrap()), expected_local_md);
+
+    let prefer_gz = client
+        .get(&srv.base)
+        .header("accept-encoding", "br;q=0.5, gzip;q=1.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prefer_gz.headers().get("content-encoding").unwrap(), "gzip");
+    assert_eq!(decode_gz(&prefer_gz.bytes().await.unwrap()), expected_local_md);
+
+    let reject_all = client
+        .get(&srv.base)
+        .header("accept-encoding", "br;q=0, gzip;q=0")
+        .send()
+        .await
+        .unwrap();
+    assert!(reject_all.headers().get("content-encoding").is_none());
+    assert_eq!(reject_all.text().await.unwrap(), expected_local_md);
+
+    let head_br = client
+        .head(&srv.base)
+        .header("accept-encoding", "br, gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head_br.status(), 200);
+    assert_eq!(head_br.headers().get("content-encoding").unwrap(), "br");
+    assert_eq!(
+        head_br
+            .headers()
+            .get("content-length")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap(),
+        local_br_body.len()
+    );
+    assert!(head_br.bytes().await.unwrap().is_empty());
+
+    // 3. Root HTML negotiates brotli and gzip with Vary: Accept, Accept-Encoding.
+    let html_br = client
+        .get(&srv.base)
+        .header("accept", "text/html,application/xhtml+xml")
+        .header("accept-encoding", "br, gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_br.status(), 200);
+    assert!(html_br
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/html"));
+    assert_eq!(html_br.headers().get("content-encoding").unwrap(), "br");
+    assert_eq!(
+        html_br.headers().get("vary").unwrap(),
+        "Accept, Accept-Encoding"
+    );
+    let html_br_body = html_br.bytes().await.unwrap();
+    assert!(html_br_body.len() < expected_html.len());
+    assert_eq!(decode_br(&html_br_body), expected_html);
+
+    let html_gz = client
+        .get(&srv.base)
+        .header("accept", "text/html")
+        .header("accept-encoding", "br;q=0, gzip;q=0.8")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_gz.headers().get("content-encoding").unwrap(), "gzip");
+    assert_eq!(decode_gz(&html_gz.bytes().await.unwrap()), expected_html);
+
+    // 4. /llms.txt negotiates encoding and sets Vary: Accept-Encoding.
+    let llms_br = client
+        .get(format!("{}/llms.txt", srv.base))
+        .header("accept-encoding", "br, gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(llms_br.status(), 200);
+    assert_eq!(llms_br.headers().get("content-encoding").unwrap(), "br");
+    assert_eq!(llms_br.headers().get("vary").unwrap(), "Accept-Encoding");
+    assert_eq!(decode_br(&llms_br.bytes().await.unwrap()), expected_local_md);
 }

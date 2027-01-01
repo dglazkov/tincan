@@ -150,9 +150,13 @@ fn is_api_path(path: &str) -> bool {
         || path.starts_with("/channels/")
         || path == "/feedback"
         || path == "/llms.txt"
+        || path == "/tincan.sh"
+        || path == "/tincan.sh/changelog"
         || path.starts_with("/nerd/")
         || (path.starts_with("/c/")
             && (path.ends_with("/messages")
+                || path.ends_with("/join")
+                || path.ends_with("/leave")
                 || path.ends_with("/guide.md")
                 || path.ends_with("/files")
                 || path.contains("/files/")))

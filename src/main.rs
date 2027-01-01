@@ -13,6 +13,7 @@ mod channel;
 mod errors;
 mod files;
 mod guides;
+mod script;
 mod store;
 mod uploads;
 
@@ -56,6 +57,8 @@ pub(crate) fn build_router(
         .route("/feedback", post(channel::feedback_handler))
         .route("/c/{id}", get(channel::get_channel_handler))
         .route("/c/{id}/guide.md", get(channel::get_channel_guide_handler))
+        .route("/c/{id}/join", post(channel::post_join_handler))
+        .route("/c/{id}/leave", post(channel::post_leave_handler))
         .route(
             "/c/{id}/messages",
             get(channel::get_messages_handler).post(channel::post_message_handler),
@@ -77,9 +80,11 @@ pub(crate) fn build_router(
         .merge(feedback_router)
         .layer(telemetry::product(move |page| products_outer.of(page)));
 
-    // Keep `server::guarded` inside `errors::map_errors` so panics still report via
-    // `telemetry::panics()` and return an empty 500 that `map_errors` turns into a recovery guide.
-    server::guarded(inner).layer(axum::middleware::from_fn(errors::map_errors))
+    // Keep `server::guarded` inside `errors::map_errors` and `script::stamp_version` so panics
+    // still report via `telemetry::panics()`, return a recovery guide, and carry the script version.
+    server::guarded(inner)
+        .layer(axum::middleware::from_fn(errors::map_errors))
+        .layer(axum::middleware::from_fn(script::stamp_version))
 }
 
 /// Loads static kit assets and constructs the guarded telemetry router and `Site`.

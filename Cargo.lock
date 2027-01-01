@@ -39,6 +39,7 @@ dependencies = [
  "serde",
  "serde_json",
  "server",
+ "sha2",
  "store",
  "telemetry",
  "tokio",

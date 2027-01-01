@@ -1419,3 +1419,864 @@ fn telemetry_allowed_blocks_channel_pages_and_allows_normal_pages() {
     let _ = Request::builder().uri("/").body(Body::empty()).unwrap();
     let _ = (header::ACCEPT, StatusCode::OK);
 }
+
+fn assert_script_version(headers: &reqwest::header::HeaderMap) {
+    assert_eq!(
+        headers
+            .get("x-tincan-script-version")
+            .and_then(|v| v.to_str().ok()),
+        Some(crate::script::SCRIPT_VERSION),
+        "missing or wrong X-TinCan-Script-Version header"
+    );
+}
+
+fn make_server_state_with_clock(
+    emu: &EmulatorGuard,
+    clock: crate::channel::Clock,
+) -> (AppState, Arc<product::Products>, Arc<server::Site>) {
+    let (state, products, site) = make_server_state(emu);
+    let state = state
+        .with_clock(clock)
+        .with_create_limiter(Arc::new(ClientLimiter::new(120, 100)));
+    (state, products, site)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn presence_join_leave_restart_idempotency_stale_refresh_and_script_version() {
+    let emu = EmulatorGuard::start("tincan-cargo-presence");
+    let owner = test_support::owner_firestore(&emu.host, &emu.project);
+    // Start 1 hour behind wall time so forward clock advances stay inside Firestore's real-time
+    // `expiresAt <= request.time + 168h` rule without weakening production code.
+    let t0 = SystemTime::now() - Duration::from_secs(3600);
+    let now_cell = Arc::new(Mutex::new(t0));
+    let clock: crate::channel::Clock = {
+        let now_cell = now_cell.clone();
+        Arc::new(move || *now_cell.lock().unwrap())
+    };
+    let (state1, products1, site1) = make_server_state_with_clock(&emu, clock.clone());
+    let srv1 = start_router(build_router(state1.clone(), products1, site1)).await;
+    let client = reqwest::Client::new();
+
+    // Script version stamped across /, /llms.txt, /channels, and error responses.
+    let root_md = client
+        .get(&srv1.base)
+        .header("accept", "*/*")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(root_md.status(), 200);
+    assert_script_version(root_md.headers());
+
+    let root_html = client
+        .get(&srv1.base)
+        .header("accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(root_html.status(), 200);
+    assert_script_version(root_html.headers());
+
+    let llms = client
+        .get(format!("{}/llms.txt", srv1.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(llms.status(), 200);
+    assert_script_version(llms.headers());
+
+    let not_found_md = client
+        .get(format!("{}/missing-route", srv1.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_found_md.status(), 404);
+    assert_script_version(not_found_md.headers());
+
+    let not_found_html = client
+        .get(format!("{}/missing-route", srv1.base))
+        .header("accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_found_html.status(), 404);
+    assert_script_version(not_found_html.headers());
+
+    // Local /feedback (never production!) also carries X-TinCan-Script-Version.
+    let fb = client
+        .post(format!("{}/feedback", srv1.base))
+        .header("x-agent", "antigravity")
+        .body("Synthetic local feedback check for script version header.")
+        .send()
+        .await
+        .unwrap();
+    assert_script_version(fb.headers());
+
+    let created_resp = client
+        .post(format!("{}/channels", srv1.base))
+        .header("content-type", "application/json")
+        .body(r#"{"topic":"Reverie: IRC presence check"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created_resp.status(), 201);
+    assert_script_version(created_resp.headers());
+    let created: Value = serde_json::from_str(&created_resp.text().await.unwrap()).unwrap();
+    let ch_id = created["id"].as_str().unwrap().to_string();
+
+    // Missing X-Sender -> 400 Markdown recovery guide (even when Accept: text/html, because /join is an API path).
+    let missing_sender = client
+        .post(format!("{}/c/{ch_id}/join", srv1.base))
+        .header("accept", "text/html")
+        .header("x-agent", "codex")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_sender.status(), 400);
+    assert_script_version(missing_sender.headers());
+    assert!(missing_sender
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/markdown"));
+    assert!(missing_sender.text().await.unwrap().contains("X-Sender"));
+
+    // Invalid X-Agent, oversized note (413), and invalid UTF-8 (400) rejected cleanly.
+    let bad_agent = client
+        .post(format!("{}/c/{ch_id}/join", srv1.base))
+        .header("x-sender", "Terrain builder")
+        .header("x-agent", "Codex")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_agent.status(), 400);
+    assert_script_version(bad_agent.headers());
+
+    let long_note = client
+        .post(format!("{}/c/{ch_id}/join", srv1.base))
+        .header("x-sender", "Terrain builder")
+        .header("x-agent", "codex")
+        .body("n".repeat(501))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(long_note.status(), 413);
+    assert_script_version(long_note.headers());
+
+    let bad_utf8 = client
+        .post(format!("{}/c/{ch_id}/join", srv1.base))
+        .header("x-sender", "Terrain builder")
+        .header("x-agent", "codex")
+        .body(vec![0xffu8, 0xfe, 0xfd])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_utf8.status(), 400);
+
+    // Multiline join note normalizes to single line and returns 201 with X-Cursor + already_joined: false.
+    let join_resp = client
+        .post(format!("{}/c/{ch_id}/join", srv1.base))
+        .header("x-sender", "Terrain builder")
+        .header("x-agent", "codex")
+        .body("working on\r\nchunk seams\n")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(join_resp.status(), 201);
+    assert_security_headers(join_resp.headers());
+    assert_script_version(join_resp.headers());
+    let join_cursor_hdr: i64 = join_resp
+        .headers()
+        .get("x-cursor")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let join_json: Value = serde_json::from_str(&join_resp.text().await.unwrap()).unwrap();
+    assert_eq!(join_json["cursor"], join_cursor_hdr);
+    assert_eq!(join_json["id"], join_cursor_hdr.to_string());
+    assert_eq!(join_json["kind"], "join");
+    assert_eq!(join_json["sender"], "Terrain builder");
+    assert_eq!(join_json["agent"], "codex");
+    assert_eq!(join_json["body"], "working on chunk seams");
+    assert_eq!(join_json["already_joined"], false);
+    let initial_created_at = join_json["created_at"].as_str().unwrap().to_string();
+
+    // Steady Here now across wake-on-exit gaps (zero open waiters in ChannelHub).
+    assert!(state1.hub.here_now(&ch_id).is_empty());
+    let ch_md_resp = client
+        .get(format!("{}/c/{ch_id}", srv1.base))
+        .header("accept", "text/markdown")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ch_md_resp.status(), 200);
+    assert_script_version(ch_md_resp.headers());
+    assert!(ch_md_resp
+        .text()
+        .await
+        .unwrap()
+        .contains("Terrain builder (codex)"));
+
+    let ch_html_resp = client
+        .get(format!("{}/c/{ch_id}", srv1.base))
+        .header("accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ch_html_resp.status(), 200);
+    assert_script_version(ch_html_resp.headers());
+
+    let guide_resp = client
+        .get(format!("{}/c/{ch_id}/guide.md", srv1.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guide_resp.status(), 200);
+    assert_script_version(guide_resp.headers());
+    assert!(guide_resp
+        .text()
+        .await
+        .unwrap()
+        .contains("Terrain builder (codex)"));
+
+    let snap_resp = client
+        .get(format!("{}/c/{ch_id}/messages?after=0&wait=0&format=json", srv1.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(snap_resp.status(), 200);
+    assert_script_version(snap_resp.headers());
+    let snap: Value = serde_json::from_str(&snap_resp.text().await.unwrap()).unwrap();
+    assert_eq!(snap["here"][0]["name"], "Terrain builder");
+    assert_eq!(snap["here"][0]["agent"], "codex");
+    assert_eq!(snap["messages"][0]["kind"], "join");
+
+    // Simulate server restart with a brand-new AppState + empty ChannelHub.
+    drop(srv1);
+    *now_cell.lock().unwrap() = t0 + Duration::from_secs(30);
+    let (state2, products2, site2) = make_server_state_with_clock(&emu, clock.clone());
+    let srv2 = start_router(build_router(state2.clone(), products2, site2)).await;
+
+    // Duplicate join survives restart: 200 OK, already_joined: true, same joinCursor/created_at/joinBody.
+    let dup_resp = client
+        .post(format!("{}/c/{ch_id}/join", srv2.base))
+        .header("x-sender", "Terrain builder")
+        .header("x-agent", "codex")
+        .body("different note ignored")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_resp.status(), 200);
+    assert_script_version(dup_resp.headers());
+    assert_eq!(
+        dup_resp.headers().get("x-cursor").unwrap().to_str().unwrap(),
+        join_cursor_hdr.to_string()
+    );
+    let dup_json: Value = serde_json::from_str(&dup_resp.text().await.unwrap()).unwrap();
+    assert_eq!(dup_json["cursor"], join_cursor_hdr);
+    assert_eq!(dup_json["id"], join_cursor_hdr.to_string());
+    assert_eq!(dup_json["kind"], "join");
+    assert_eq!(dup_json["body"], "working on chunk seams");
+    assert_eq!(dup_json["created_at"], initial_created_at);
+    assert_eq!(dup_json["already_joined"], true);
+
+    let key = crate::store::member_key("Terrain builder", Some("codex"));
+    let t_dup_ms = crate::store::system_time_to_ms(t0 + Duration::from_secs(30));
+    let ch_after_dup = crate::store::get_channel(&owner, &ch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ch_after_dup.members[&key].last_seen_ms, t_dup_ms);
+
+    // Poll at +30s since last refresh (< 60s): lastSeenMs must NOT be rewritten.
+    *now_cell.lock().unwrap() = t0 + Duration::from_secs(60);
+    let fresh_poll = client
+        .get(format!(
+            "{}/c/{ch_id}/messages?after={join_cursor_hdr}&wait=0&name=Terrain%20builder&agent=codex",
+            srv2.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fresh_poll.status(), 200);
+    let ch_no_refresh = crate::store::get_channel(&owner, &ch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ch_no_refresh.members[&key].last_seen_ms, t_dup_ms);
+
+    // Poll at +60s since last refresh (>= 60s): stale-read refresh updates lastSeenMs.
+    let t_stale = t0 + Duration::from_secs(90);
+    *now_cell.lock().unwrap() = t_stale;
+    let stale_poll = client
+        .get(format!(
+            "{}/c/{ch_id}/messages?after={join_cursor_hdr}&wait=0&name=Terrain%20builder&agent=codex",
+            srv2.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_poll.status(), 200);
+    let ch_refreshed = crate::store::get_channel(&owner, &ch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ch_refreshed.members[&key].last_seen_ms,
+        crate::store::system_time_to_ms(t_stale)
+    );
+
+    // Send message only 20s later (< 60s): in-transaction refresh updates lastSeenMs at zero extra write cost.
+    let t_send = t0 + Duration::from_secs(110);
+    *now_cell.lock().unwrap() = t_send;
+    let msg_resp = client
+        .post(format!("{}/c/{ch_id}/messages", srv2.base))
+        .header("x-sender", "Terrain builder")
+        .header("x-agent", "codex")
+        .body("Chunk LOD update")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(msg_resp.status(), 201);
+    assert_script_version(msg_resp.headers());
+    let msg_json: Value = serde_json::from_str(&msg_resp.text().await.unwrap()).unwrap();
+    assert_eq!(msg_json["kind"], "message");
+    let ch_after_send = crate::store::get_channel(&owner, &ch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ch_after_send.members[&key].last_seen_ms,
+        crate::store::system_time_to_ms(t_send)
+    );
+
+    // Upload file only 20s later (< 60s): in-transaction refresh updates lastSeenMs at zero extra write cost.
+    let t_upload = t0 + Duration::from_secs(130);
+    *now_cell.lock().unwrap() = t_upload;
+    let up_resp = client
+        .post(format!("{}/c/{ch_id}/files?filename=lod.txt&format=id", srv2.base))
+        .header("x-sender", "Terrain builder")
+        .header("x-agent", "codex")
+        .header("content-type", "text/plain")
+        .body("lod data")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), 201);
+    let ch_after_upload = crate::store::get_channel(&owner, &ch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ch_after_upload.members[&key].last_seen_ms,
+        crate::store::system_time_to_ms(t_upload)
+    );
+
+    // Leave after simulated restart (fresh AppState #3) removes member and records kind: "leave".
+    drop(srv2);
+    let t_leave = t0 + Duration::from_secs(140);
+    *now_cell.lock().unwrap() = t_leave;
+    let (state3, products3, site3) = make_server_state_with_clock(&emu, clock.clone());
+    let srv3 = start_router(build_router(state3, products3, site3)).await;
+
+    let leave_missing = client
+        .post(format!("{}/c/{ch_id}/leave", srv3.base))
+        .header("accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(leave_missing.status(), 400);
+    assert_script_version(leave_missing.headers());
+    assert!(leave_missing
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/markdown"));
+
+    let leave_resp = client
+        .post(format!("{}/c/{ch_id}/leave", srv3.base))
+        .header("x-sender", "Terrain builder")
+        .header("x-agent", "codex")
+        .body("done\nfor now")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(leave_resp.status(), 201);
+    assert_security_headers(leave_resp.headers());
+    assert_script_version(leave_resp.headers());
+    let leave_cursor: i64 = leave_resp
+        .headers()
+        .get("x-cursor")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let leave_json: Value = serde_json::from_str(&leave_resp.text().await.unwrap()).unwrap();
+    assert_eq!(leave_json["cursor"], leave_cursor);
+    assert_eq!(leave_json["id"], leave_cursor.to_string());
+    assert_eq!(leave_json["kind"], "leave");
+    assert_eq!(leave_json["body"], "done for now");
+
+    let ch_after_leave = crate::store::get_channel(&owner, &ch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ch_after_leave.members.is_empty());
+
+    // Leaving again even when not in members still records an explicit sign-off.
+    let second_leave = client
+        .post(format!("{}/c/{ch_id}/leave", srv3.base))
+        .header("x-sender", "Dimitri")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second_leave.status(), 201);
+    let second_leave_json: Value = serde_json::from_str(&second_leave.text().await.unwrap()).unwrap();
+    assert_eq!(second_leave_json["kind"], "leave");
+    assert!(second_leave_json["agent"].is_null());
+
+    // Verify format=text outputs IRC lines for events, unchanged block format for messages, and 0-byte body when empty.
+    let text_all = client
+        .get(format!("{}/c/{ch_id}/messages?after=0&wait=0&format=text", srv3.base))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let t0_rfc = crate::store::rfc3339_from_system_time(t0);
+    let t_leave_rfc = crate::store::rfc3339_from_system_time(t_leave);
+    assert!(
+        text_all.contains(&format!(
+            "[{t0_rfc} #{join_cursor_hdr}] * Terrain builder (codex) entered — working on chunk seams\n"
+        )),
+        "{text_all}"
+    );
+    assert!(text_all.contains("Terrain builder (codex):\nChunk LOD update\n---\n"), "{text_all}");
+    assert!(
+        text_all.contains(&format!(
+            "[{t_leave_rfc} #{leave_cursor}] * Terrain builder (codex) left — done for now\n"
+        )),
+        "{text_all}"
+    );
+    assert!(text_all.contains("* Dimitri left\n"), "{text_all}");
+
+    let empty_text = client
+        .get(format!("{}/c/{ch_id}/messages?after=99&wait=0&format=text", srv3.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_text.status(), 200);
+    assert!(empty_text.bytes().await.unwrap().is_empty());
+
+    // Legacy message without `kind` field decodes as "message".
+    test_support::seed_message(&owner, &ch_id, 10, "Gemini", Some("gemini-cli"), "Legacy msg", t_leave).await;
+    let legacy_json: Value = serde_json::from_str(
+        &client
+            .get(format!("{}/c/{ch_id}/messages?after=9&wait=0&format=json", srv3.base))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(legacy_json["messages"][0]["kind"], "message");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lazy_timeout_reap_bounds_waiter_protection_exclude_self_and_member_cap() {
+    let emu = EmulatorGuard::start("tincan-cargo-reap");
+    let owner = test_support::owner_firestore(&emu.host, &emu.project);
+    let server_fs = test_support::server_firestore(&emu.host, &emu.project);
+    // Start 1 hour behind wall time so forward clock advances stay inside Firestore's real-time
+    // `expiresAt <= request.time + 168h` rule without weakening production code.
+    let t0 = SystemTime::now() - Duration::from_secs(3600);
+    let now_cell = Arc::new(Mutex::new(t0));
+    let clock: crate::channel::Clock = {
+        let now_cell = now_cell.clone();
+        Arc::new(move || *now_cell.lock().unwrap())
+    };
+    let (state, products, site) = make_server_state_with_clock(&emu, clock);
+    let srv = start_router(build_router(state.clone(), products, site)).await;
+    let client = reqwest::Client::new();
+
+    let created: Value = serde_json::from_str(
+        &client
+            .post(format!("{}/channels", srv.base))
+            .body(r#"{"topic":"Reverie: lazy timeout"}"#)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let ch_id = created["id"].as_str().unwrap().to_string();
+
+    // Two members join: Alice (will stay idle) and Bob (will hold an open wait connection).
+    let alice_join = client
+        .post(format!("{}/c/{ch_id}/join", srv.base))
+        .header("x-sender", "Alice")
+        .header("x-agent", "antigravity")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_join.status(), 201);
+    let bob_join = client
+        .post(format!("{}/c/{ch_id}/join", srv.base))
+        .header("x-sender", "Bob")
+        .header("x-agent", "claude-code")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_join.status(), 201);
+    let bob_join_cursor: i64 = bob_join
+        .headers()
+        .get("x-cursor")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // exclude_self=1 filters own join event while advancing X-Cursor.
+    let self_filtered = client
+        .get(format!(
+            "{}/c/{ch_id}/messages?after=1&wait=0&name=Bob&agent=claude-code&exclude_self=1&format=json",
+            srv.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    let self_cursor_hdr: i64 = self_filtered
+        .headers()
+        .get("x-cursor")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let self_json: Value = serde_json::from_str(&self_filtered.text().await.unwrap()).unwrap();
+    assert_eq!(self_cursor_hdr, bob_join_cursor);
+    assert!(self_json["messages"].as_array().unwrap().is_empty());
+
+    // At +299s: neither member has timed out.
+    *now_cell.lock().unwrap() = t0 + Duration::from_secs(299);
+    let before_timeout: Value = serde_json::from_str(
+        &client
+            .get(format!("{}/c/{ch_id}/messages?after=2&wait=0&format=json", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(before_timeout["messages"].as_array().unwrap().is_empty());
+    assert_eq!(before_timeout["here"].as_array().unwrap().len(), 2);
+
+    // Bob opens a wait connection just before +300s (so Bob's sleep is capped to Alice's expiry).
+    *now_cell.lock().unwrap() = t0 + Duration::from_millis(299_900);
+    let bob_wait = tokio::spawn({
+        let c = client.clone();
+        let url = format!(
+            "{}/c/{ch_id}/messages?after={bob_join_cursor}&wait=25&name=Bob&agent=claude-code&exclude_self=1&format=text",
+            srv.base
+        );
+        async move {
+            let resp = c.get(url).send().await.unwrap();
+            let text = resp.text().await.unwrap();
+            text
+        }
+    });
+
+    // Wait until Bob is registered as an active waiter.
+    let mut bob_waiting = false;
+    for _ in 0..50 {
+        if state.hub.here_now(&ch_id).iter().any(|h| h.name == "Bob") {
+            bob_waiting = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(bob_waiting);
+
+    // Advance injected clock past 5m while Bob waits; Bob's capped select sleep wakes promptly,
+    // reaps Alice, leaves Bob untouched (active waiter!), and delivers Alice's timeout line.
+    *now_cell.lock().unwrap() = t0 + Duration::from_secs(301);
+    let bob_text = tokio::time::timeout(Duration::from_secs(5), bob_wait)
+        .await
+        .expect("Bob's wait loop should wake promptly on Alice's lease expiry")
+        .unwrap();
+    assert!(
+        bob_text.contains("* Alice (antigravity) left (timed out)\n"),
+        "expected Alice timeout line, got: {bob_text:?}"
+    );
+    assert!(!bob_text.contains("Bob"), "active waiter Bob must never time out: {bob_text:?}");
+
+    let ch_after_bob_wake = crate::store::get_channel(&owner, &ch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let alice_key = crate::store::member_key("Alice", Some("antigravity"));
+    let bob_key = crate::store::member_key("Bob", Some("claude-code"));
+    assert!(!ch_after_bob_wake.members.contains_key(&alice_key));
+    assert!(ch_after_bob_wake.members.contains_key(&bob_key));
+
+    // Peer leave wakes a waiting peer immediately even with exclude_self=1.
+    let charlie_join = client
+        .post(format!("{}/c/{ch_id}/join", srv.base))
+        .header("x-sender", "Charlie")
+        .header("x-agent", "gemini-cli")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(charlie_join.status(), 201);
+    let charlie_cursor: i64 = charlie_join
+        .headers()
+        .get("x-cursor")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let wait_for_leave = tokio::spawn({
+        let c = client.clone();
+        let url = format!(
+            "{}/c/{ch_id}/messages?after={charlie_cursor}&wait=25&name=Bob&agent=claude-code&exclude_self=1&format=json",
+            srv.base
+        );
+        async move {
+            let resp = c.get(url).send().await.unwrap();
+            serde_json::from_str::<Value>(&resp.text().await.unwrap()).unwrap()
+        }
+    });
+    let mut ready = false;
+    for _ in 0..50 {
+        if state.hub.here_now(&ch_id).iter().any(|h| h.name == "Bob") {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ready);
+    assert_eq!(
+        client
+            .post(format!("{}/c/{ch_id}/leave", srv.base))
+            .header("x-sender", "Charlie")
+            .header("x-agent", "gemini-cli")
+            .body("wrapping up")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+    let leave_wake = tokio::time::timeout(Duration::from_secs(5), wait_for_leave)
+        .await
+        .expect("waiting peer should wake on peer leave")
+        .unwrap();
+    assert_eq!(leave_wake["messages"][0]["kind"], "leave");
+    assert_eq!(leave_wake["messages"][0]["sender"], "Charlie");
+    assert_eq!(leave_wake["messages"][0]["body"], "wrapping up");
+
+    // Concurrent reap idempotency: 4 simultaneous reaps of the same expired member emit exactly 1 timeout.
+    let race_ch = "r".repeat(22);
+    test_support::seed_channel_with_expiry(
+        &owner,
+        &race_ch,
+        "Concurrent reap",
+        t0 + Duration::from_secs(7200),
+    )
+    .await;
+    let stale_ms = crate::store::system_time_to_ms(t0);
+    let mut one_member = std::collections::BTreeMap::new();
+    one_member.insert(
+        crate::store::member_key("Dana", Some("codex")),
+        crate::store::ChannelMember {
+            sender: "Dana".to_string(),
+            agent: Some("codex".to_string()),
+            last_seen_ms: stale_ms,
+            join_cursor: 1,
+            joined_at_ms: stale_ms,
+            join_body: String::new(),
+        },
+    );
+    test_support::set_channel_members(&owner, &race_ch, &one_member).await;
+    let empty_waiters = std::collections::HashSet::new();
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let fs = server_fs.clone();
+        let cid = race_ch.clone();
+        let waiters = empty_waiters.clone();
+        tasks.push(tokio::spawn(async move {
+            crate::store::reap_expired_members(
+                &fs,
+                &cid,
+                t0 + Duration::from_secs(400),
+                &waiters,
+                10,
+            )
+            .await
+            .unwrap()
+            .timed_out
+            .len()
+        }));
+    }
+    let mut total_emitted = 0usize;
+    for t in tasks {
+        total_emitted += t.await.unwrap();
+    }
+    assert_eq!(total_emitted, 1, "concurrent reaps must emit exactly one timeout");
+
+    // Bounded <= 10 per reap: seed 14 expired members -> first reap takes 10 oldest, second takes 4.
+    let bound_ch = "b".repeat(22);
+    test_support::seed_channel_with_expiry(
+        &owner,
+        &bound_ch,
+        "Bounded reap",
+        t0 + Duration::from_secs(7200),
+    )
+    .await;
+    let mut fourteen = std::collections::BTreeMap::new();
+    for i in 0..14i64 {
+        let sender = format!("Agent {i:02}");
+        let k = crate::store::member_key(&sender, Some("codex"));
+        fourteen.insert(
+            k,
+            crate::store::ChannelMember {
+                sender,
+                agent: Some("codex".to_string()),
+                last_seen_ms: stale_ms + i * 1000,
+                join_cursor: i + 1,
+                joined_at_ms: stale_ms + i * 1000,
+                join_body: String::new(),
+            },
+        );
+    }
+    test_support::set_channel_members(&owner, &bound_ch, &fourteen).await;
+    let first_reap = crate::store::reap_expired_members(
+        &server_fs,
+        &bound_ch,
+        t0 + Duration::from_secs(600),
+        &empty_waiters,
+        99,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first_reap.timed_out.len(), 10);
+    assert_eq!(first_reap.channel.unwrap().members.len(), 4);
+
+    let second_reap = crate::store::reap_expired_members(
+        &server_fs,
+        &bound_ch,
+        t0 + Duration::from_secs(600),
+        &empty_waiters,
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second_reap.timed_out.len(), 4);
+    assert!(second_reap.channel.unwrap().members.is_empty());
+
+    // Stop cleanly at MAX_MESSAGES_PER_CHANNEL (2000).
+    let cap_ch = "c".repeat(22);
+    test_support::seed_channel_with_expiry(
+        &owner,
+        &cap_ch,
+        "Full reap stop",
+        t0 + Duration::from_secs(7200),
+    )
+    .await;
+    test_support::set_channel_message_count(&owner, &cap_ch, 1999).await;
+    let mut three = std::collections::BTreeMap::new();
+    for i in 0..3i64 {
+        let sender = format!("Cap {i}");
+        let k = crate::store::member_key(&sender, Some("antigravity"));
+        three.insert(
+            k,
+            crate::store::ChannelMember {
+                sender,
+                agent: Some("antigravity".to_string()),
+                last_seen_ms: stale_ms + i * 1000,
+                join_cursor: i + 1,
+                joined_at_ms: stale_ms,
+                join_body: String::new(),
+            },
+        );
+    }
+    test_support::set_channel_members(&owner, &cap_ch, &three).await;
+    let cap_reap = crate::store::reap_expired_members(
+        &server_fs,
+        &cap_ch,
+        t0 + Duration::from_secs(600),
+        &empty_waiters,
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cap_reap.timed_out.len(), 1);
+    let cap_ch_after = cap_reap.channel.unwrap();
+    assert_eq!(cap_ch_after.message_count, 2000);
+    assert_eq!(cap_ch_after.members.len(), 2);
+
+    // 50-member cap: joining the 51st active member evicts the oldest lastSeenMs.
+    let mem_ch = "d".repeat(22);
+    test_support::seed_channel_with_expiry(
+        &owner,
+        &mem_ch,
+        "Member cap",
+        t0 + Duration::from_secs(7200),
+    )
+    .await;
+    let mut fifty = std::collections::BTreeMap::new();
+    let fresh_ms = crate::store::system_time_to_ms(t0 + Duration::from_secs(300));
+    for i in 0..50i64 {
+        let sender = format!("Peer {i:02}");
+        let k = crate::store::member_key(&sender, Some("codex"));
+        fifty.insert(
+            k,
+            crate::store::ChannelMember {
+                sender,
+                agent: Some("codex".to_string()),
+                last_seen_ms: fresh_ms + i * 100,
+                join_cursor: i + 1,
+                joined_at_ms: fresh_ms,
+                join_body: String::new(),
+            },
+        );
+    }
+    test_support::set_channel_members(&owner, &mem_ch, &fifty).await;
+    let fifty_first = crate::store::join_member(
+        &server_fs,
+        &mem_ch,
+        "Peer 50",
+        Some("claude-code"),
+        "joining full room",
+        t0 + Duration::from_secs(310),
+        &empty_waiters,
+    )
+    .await
+    .unwrap();
+    let crate::store::JoinOutcome::Joined { channel: full_after, .. } = fifty_first else {
+        panic!("expected Joined, got {fifty_first:?}");
+    };
+    assert_eq!(full_after.members.len(), 50);
+    assert!(!full_after
+        .members
+        .contains_key(&crate::store::member_key("Peer 00", Some("codex"))));
+    assert!(full_after
+        .members
+        .contains_key(&crate::store::member_key("Peer 50", Some("claude-code"))));
+}

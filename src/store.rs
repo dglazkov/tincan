@@ -3,12 +3,13 @@
 //!
 //! This is the only module in Tin Can that imports or touches `crux/store`'s `Firestore`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use store::{
     new_sandbox_pass_name, Document, Error, Firestore, ForwardedHostTrust, ListOptions,
     Precondition, Query, SandboxConfig, Storage, TokenSource, WriteOp, WriteOptions,
@@ -79,6 +80,21 @@ pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Maximum sender display name length in Unicode scalar values.
 pub const MAX_SENDER_CHARS: usize = 80;
+
+/// Maximum optional note length on join/leave events in Unicode scalar values.
+pub const MAX_PRESENCE_NOTE_CHARS: usize = 500;
+
+/// Maximum number of durable joined-member leases kept in `channels/{channel}.members`.
+pub const MAX_CHANNEL_MEMBERS: usize = 50;
+
+/// Maximum number of expired members reaped in a single Firestore transaction.
+pub const MAX_REAP_PER_TX: usize = 10;
+
+/// Idle lease duration for joined members with no open wait connection (5 minutes, in ms).
+pub const MEMBER_IDLE_TIMEOUT_MS: i64 = 5 * 60 * 1000;
+
+/// Minimum age before a read refreshes an existing joined member's `lastSeenMs` (60 seconds).
+pub const MEMBER_STALE_REFRESH_AFTER: Duration = Duration::from_secs(60);
 
 /// Maximum file attachment IDs linked to a single message.
 pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 5;
@@ -183,6 +199,59 @@ impl Store {
         list_messages_after(&self.firestore, channel_id, after, limit).await
     }
 
+    pub async fn join_member(
+        &self,
+        channel_id: &str,
+        sender: &str,
+        agent: Option<&str>,
+        note: &str,
+        now: SystemTime,
+        active_waiters: &HashSet<String>,
+    ) -> Result<JoinOutcome, StoreError> {
+        join_member(
+            &self.firestore,
+            channel_id,
+            sender,
+            agent,
+            note,
+            now,
+            active_waiters,
+        )
+        .await
+    }
+
+    pub async fn leave_member(
+        &self,
+        channel_id: &str,
+        sender: &str,
+        agent: Option<&str>,
+        note: &str,
+        now: SystemTime,
+    ) -> Result<AppendOutcome, StoreError> {
+        leave_member(&self.firestore, channel_id, sender, agent, note, now).await
+    }
+
+    pub async fn touch_member_if_stale(
+        &self,
+        channel_id: &str,
+        sender: &str,
+        agent: Option<&str>,
+        now: SystemTime,
+        stale_after: Duration,
+    ) -> Result<bool, StoreError> {
+        touch_member_if_stale(&self.firestore, channel_id, sender, agent, now, stale_after).await
+    }
+
+    pub async fn reap_expired_members(
+        &self,
+        channel_id: &str,
+        now: SystemTime,
+        active_waiters: &HashSet<String>,
+        max_reap: usize,
+    ) -> Result<ReapOutcome, StoreError> {
+        reap_expired_members(&self.firestore, channel_id, now, active_waiters, max_reap).await
+    }
+
     pub async fn record_file(
         &self,
         channel_id: &str,
@@ -277,18 +346,93 @@ impl Store {
     }
 }
 
+/// Event kind stored on `channels/{channel}/messages/{seq}`.
+///
+/// Omitted `kind` fields on older documents decode as [`MessageKind::Message`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageKind {
+    #[default]
+    Message,
+    Join,
+    Leave,
+    Timeout,
+}
+
+impl MessageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Message => "message",
+            Self::Join => "join",
+            Self::Leave => "leave",
+            Self::Timeout => "timeout",
+        }
+    }
+
+    pub fn from_str_opt(raw: Option<&str>) -> Result<Self, StoreError> {
+        match raw {
+            None | Some("message") => Ok(Self::Message),
+            Some("join") => Ok(Self::Join),
+            Some("leave") => Ok(Self::Leave),
+            Some("timeout") => Ok(Self::Timeout),
+            Some(other) => Err(StoreError::Unreached(format!(
+                "unknown message kind: {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Durable joined-member lease stored inside `channels/{channel}.members`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelMember {
+    pub sender: String,
+    pub agent: Option<String>,
+    pub last_seen_ms: i64,
+    pub join_cursor: i64,
+    pub joined_at_ms: i64,
+    pub join_body: String,
+}
+
 /// Decoded metadata for one channel document at `channels/{channel}`.
 #[derive(Clone, Debug)]
 pub struct ChannelRecord {
     pub id: String,
     pub topic: String,
     pub next_cursor: i64,
-    #[allow(dead_code)]
     pub message_count: i64,
     pub file_count: i64,
     pub expires_at: SystemTime,
     #[allow(dead_code)]
     pub created_at: Option<SystemTime>,
+    pub members: BTreeMap<String, ChannelMember>,
+}
+
+impl ChannelRecord {
+    /// Returns true if at least one member lease has expired and does not hold an active waiter.
+    pub fn has_expired_non_waiter(&self, now_ms: i64, active_waiters: &HashSet<String>) -> bool {
+        self.members.iter().any(|(key, member)| {
+            !active_waiters.contains(key)
+                && member.last_seen_ms.saturating_add(MEMBER_IDLE_TIMEOUT_MS) <= now_ms
+        })
+    }
+
+    /// Returns the earliest expiry timestamp (in ms) among joined members not holding an active waiter.
+    pub fn next_non_waiter_expiry_ms(&self, active_waiters: &HashSet<String>) -> Option<i64> {
+        self.members
+            .iter()
+            .filter(|(key, _)| !active_waiters.contains(*key))
+            .map(|(_, member)| member.last_seen_ms.saturating_add(MEMBER_IDLE_TIMEOUT_MS))
+            .min()
+    }
+
+    /// Returns true if `key` exists in `members` and `now_ms - last_seen_ms >= stale_after`.
+    pub fn is_member_stale(&self, key: &str, now_ms: i64, stale_after: Duration) -> bool {
+        let Some(member) = self.members.get(key) else {
+            return false;
+        };
+        let threshold_ms = i64::try_from(stale_after.as_millis()).unwrap_or(i64::MAX);
+        now_ms.saturating_sub(member.last_seen_ms) >= threshold_ms
+    }
 }
 
 /// Decoded metadata for one file document at `channels/{channel}/files/{file}`.
@@ -338,6 +482,7 @@ pub enum RecordFileOutcome {
 pub struct MessageRecord {
     pub cursor: i64,
     pub id: String,
+    pub kind: MessageKind,
     pub sender: String,
     pub agent: Option<String>,
     pub body: String,
@@ -348,13 +493,14 @@ pub struct MessageRecord {
 /// Input payload for appending a message inside a Firestore transaction.
 #[derive(Clone, Debug)]
 pub struct NewMessage {
+    pub kind: MessageKind,
     pub sender: String,
     pub agent: Option<String>,
     pub body: String,
     pub attachment_ids: Vec<String>,
 }
 
-/// Outcome of a transactional [`append_message`] attempt.
+/// Outcome of a transactional [`append_message`] or [`leave_member`] attempt.
 #[derive(Clone, Debug)]
 pub enum AppendOutcome {
     Appended {
@@ -367,6 +513,36 @@ pub enum AppendOutcome {
         expires_at: SystemTime,
     },
     ChannelFull,
+}
+
+/// Outcome of a transactional [`join_member`] attempt.
+#[derive(Clone, Debug)]
+pub enum JoinOutcome {
+    Joined {
+        #[allow(dead_code)]
+        channel: ChannelRecord,
+        message: MessageRecord,
+        #[allow(dead_code)]
+        timed_out: Vec<MessageRecord>,
+    },
+    AlreadyJoined {
+        #[allow(dead_code)]
+        channel: ChannelRecord,
+        member: ChannelMember,
+        timed_out: Vec<MessageRecord>,
+    },
+    NotFound,
+    Expired {
+        expires_at: SystemTime,
+    },
+    ChannelFull,
+}
+
+/// Outcome of a transactional [`reap_expired_members`] call.
+#[derive(Clone, Debug)]
+pub struct ReapOutcome {
+    pub channel: Option<ChannelRecord>,
+    pub timed_out: Vec<MessageRecord>,
 }
 
 /// Summary returned by [`sweep_expired`].
@@ -547,6 +723,50 @@ fn is_valid_sha256(sha256: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Deterministic map key for `(sender, agent)` inside `channels/{channel}.members`.
+///
+/// Uses length-prefixed SHA-256 so distinct `(sender, agent)` pairs never collide.
+pub fn member_key(sender: &str, agent: Option<&str>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update((sender.len() as u64).to_be_bytes());
+    hasher.update(sender.as_bytes());
+    match agent {
+        Some(slug) => {
+            hasher.update([1u8]);
+            hasher.update((slug.len() as u64).to_be_bytes());
+            hasher.update(slug.as_bytes());
+        }
+        None => {
+            hasher.update([0u8]);
+        }
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(26);
+    out.push_str("m_");
+    for byte in &digest[..12] {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Converts a [`SystemTime`] to epoch milliseconds (saturating to `0` before epoch).
+pub fn system_time_to_ms(at: SystemTime) -> i64 {
+    match at.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
+        Err(_) => 0,
+    }
+}
+
+/// Converts epoch milliseconds back to [`SystemTime`] (clamping negative values to epoch).
+pub fn system_time_from_ms(ms: i64) -> SystemTime {
+    if ms <= 0 {
+        UNIX_EPOCH
+    } else {
+        UNIX_EPOCH + Duration::from_millis(ms as u64)
+    }
+}
+
 fn channel_expiry_from(now: SystemTime) -> SystemTime {
     now + CHANNEL_TTL.saturating_sub(CHANNEL_TTL_SKEW_MARGIN)
 }
@@ -632,6 +852,72 @@ fn decode_file(doc: &Document) -> Result<FileRecord, StoreError> {
     })
 }
 
+fn encode_member(member: &ChannelMember) -> Value {
+    let mut obj = Map::new();
+    obj.insert("sender".to_string(), Value::String(member.sender.clone()));
+    if let Some(agent) = &member.agent {
+        obj.insert("agent".to_string(), Value::String(agent.clone()));
+    }
+    obj.insert("lastSeenMs".to_string(), json!(member.last_seen_ms));
+    obj.insert("joinCursor".to_string(), json!(member.join_cursor));
+    obj.insert("joinedAtMs".to_string(), json!(member.joined_at_ms));
+    obj.insert(
+        "joinBody".to_string(),
+        Value::String(member.join_body.clone()),
+    );
+    Value::Object(obj)
+}
+
+fn encode_members_map(members: &BTreeMap<String, ChannelMember>) -> Value {
+    let mut map = Map::with_capacity(members.len());
+    for (key, member) in members {
+        map.insert(key.clone(), encode_member(member));
+    }
+    Value::Object(map)
+}
+
+fn decode_member(val: &Value) -> Option<ChannelMember> {
+    let obj = val.as_object()?;
+    let sender = obj.get("sender")?.as_str()?.to_string();
+    if sender.is_empty() || sender.chars().count() > MAX_SENDER_CHARS {
+        return None;
+    }
+    let agent = match obj.get("agent") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if is_valid_agent_slug(s) => Some(s.clone()),
+        _ => return None,
+    };
+    let last_seen_ms = obj.get("lastSeenMs")?.as_i64()?;
+    let join_cursor = obj.get("joinCursor")?.as_i64()?;
+    let joined_at_ms = obj.get("joinedAtMs")?.as_i64()?;
+    let join_body = obj
+        .get("joinBody")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Some(ChannelMember {
+        sender,
+        agent,
+        last_seen_ms,
+        join_cursor,
+        joined_at_ms,
+        join_body,
+    })
+}
+
+fn decode_members_map(raw: Option<&Value>) -> BTreeMap<String, ChannelMember> {
+    let Some(obj) = raw.and_then(Value::as_object) else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (key, val) in obj {
+        if let Some(member) = decode_member(val) {
+            out.insert(key.clone(), member);
+        }
+    }
+    out
+}
+
 fn decode_channel(doc: &Document) -> Result<ChannelRecord, StoreError> {
     let id = doc.id().to_string();
     let topic = doc
@@ -666,6 +952,7 @@ fn decode_channel(doc: &Document) -> Result<ChannelRecord, StoreError> {
         .get("createdAt")
         .and_then(Value::as_str)
         .and_then(parse_rfc3339_system_time);
+    let members = decode_members_map(doc.fields.get("members"));
     Ok(ChannelRecord {
         id,
         topic,
@@ -674,6 +961,7 @@ fn decode_channel(doc: &Document) -> Result<ChannelRecord, StoreError> {
         file_count,
         expires_at,
         created_at,
+        members,
     })
 }
 
@@ -685,6 +973,16 @@ fn decode_message(doc: &Document) -> Result<MessageRecord, StoreError> {
         .and_then(Value::as_i64)
         .or_else(|| id.parse::<i64>().ok())
         .ok_or_else(|| StoreError::Unreached(format!("message {} missing cursor", doc.path)))?;
+    let kind = match doc.fields.get("kind") {
+        None | Some(Value::Null) => MessageKind::Message,
+        Some(Value::String(s)) => MessageKind::from_str_opt(Some(s.as_str()))?,
+        Some(other) => {
+            return Err(StoreError::Unreached(format!(
+                "message {} has non-string kind: {other}",
+                doc.path
+            )));
+        }
+    };
     let sender = doc
         .fields
         .get("sender")
@@ -722,6 +1020,7 @@ fn decode_message(doc: &Document) -> Result<MessageRecord, StoreError> {
     Ok(MessageRecord {
         cursor,
         id,
+        kind,
         sender,
         agent,
         body,
@@ -859,21 +1158,29 @@ pub async fn append_message(
                 let mut channel_fields = Map::new();
                 channel_fields.insert("nextCursor".to_string(), json!(cursor));
                 channel_fields.insert("messageCount".to_string(), json!(next_message_count));
+                let mut mask = vec![
+                    "nextCursor".to_string(),
+                    "messageCount".to_string(),
+                    "expiresAt".to_string(),
+                ];
+                let sender_key = member_key(&msg.sender, msg.agent.as_deref());
+                if let Some(member) = channel.members.get_mut(&sender_key) {
+                    member.last_seen_ms = system_time_to_ms(now);
+                    channel_fields.insert("members".to_string(), encode_members_map(&channel.members));
+                    mask.push("members".to_string());
+                }
                 tx.push(WriteOp::SetTimed {
                     path: channel_path,
                     fields: channel_fields,
                     timestamps: vec![("expiresAt".to_string(), new_expires_at)],
-                    mask: Some(vec![
-                        "nextCursor".to_string(),
-                        "messageCount".to_string(),
-                        "expiresAt".to_string(),
-                    ]),
+                    mask: Some(mask),
                     server_timestamps: Vec::new(),
                     precondition: None,
                 });
 
                 let mut msg_fields = Map::new();
                 msg_fields.insert("cursor".to_string(), json!(cursor));
+                msg_fields.insert("kind".to_string(), Value::String(msg.kind.as_str().to_string()));
                 msg_fields.insert("sender".to_string(), Value::String(msg.sender.clone()));
                 if let Some(agent) = &msg.agent {
                     msg_fields.insert("agent".to_string(), Value::String(agent.clone()));
@@ -897,6 +1204,7 @@ pub async fn append_message(
                 let message = MessageRecord {
                     cursor,
                     id: cursor.to_string(),
+                    kind: msg.kind,
                     sender: msg.sender,
                     agent: msg.agent,
                     body: msg.body,
@@ -926,6 +1234,545 @@ pub async fn list_messages_after(
         .limit(limit.min(MAX_MESSAGES_PER_CHANNEL as u32));
     let docs = firestore.query_raw(&query).await?;
     docs.iter().map(decode_message).collect()
+}
+
+fn validate_presence_identity(
+    sender: &str,
+    agent: Option<&str>,
+    note: &str,
+) -> Result<(), StoreError> {
+    if sender.is_empty() || sender.chars().count() > MAX_SENDER_CHARS {
+        return Err(StoreError::Said(
+            400,
+            format!("sender must be 1..={MAX_SENDER_CHARS} characters"),
+        ));
+    }
+    if let Some(slug) = agent {
+        if !is_valid_agent_slug(slug) {
+            return Err(StoreError::Said(
+                400,
+                format!("invalid agent slug: {slug:?}"),
+            ));
+        }
+    }
+    if note.chars().count() > MAX_PRESENCE_NOTE_CHARS {
+        return Err(StoreError::Said(
+            413,
+            format!("note exceeds {MAX_PRESENCE_NOTE_CHARS} characters"),
+        ));
+    }
+    Ok(())
+}
+
+fn collect_expired_keys(
+    members: &BTreeMap<String, ChannelMember>,
+    now_ms: i64,
+    active_waiters: &HashSet<String>,
+    max_reap: usize,
+) -> Vec<String> {
+    let mut candidates: Vec<(i64, String)> = members
+        .iter()
+        .filter(|(key, member)| {
+            !active_waiters.contains(*key)
+                && member.last_seen_ms.saturating_add(MEMBER_IDLE_TIMEOUT_MS) <= now_ms
+        })
+        .map(|(key, member)| (member.last_seen_ms, key.clone()))
+        .collect();
+    candidates.sort();
+    candidates.into_iter().take(max_reap).map(|(_, k)| k).collect()
+}
+
+fn evict_oldest_member(
+    members: &mut BTreeMap<String, ChannelMember>,
+    active_waiters: &HashSet<String>,
+) {
+    if members.len() < MAX_CHANNEL_MEMBERS {
+        return;
+    }
+    // Prefer evicting the oldest non-waiter so open wait connections stay protected;
+    // fall back to the oldest lastSeenMs overall only if all 50 slots hold active waiters.
+    let victim = members
+        .iter()
+        .filter(|(key, _)| !active_waiters.contains(*key))
+        .min_by_key(|(key, member)| (member.last_seen_ms, *key))
+        .or_else(|| members.iter().min_by_key(|(key, member)| (member.last_seen_ms, *key)))
+        .map(|(key, _)| key.clone());
+    if let Some(key) = victim {
+        members.remove(&key);
+    }
+}
+
+fn build_event_write(
+    channel_id: &str,
+    cursor: i64,
+    kind: MessageKind,
+    sender: String,
+    agent: Option<String>,
+    body: String,
+    now: SystemTime,
+) -> Result<(WriteOp, MessageRecord), StoreError> {
+    let message_path = checked_message_path(channel_id, cursor)?;
+    let mut fields = Map::new();
+    fields.insert("cursor".to_string(), json!(cursor));
+    fields.insert("kind".to_string(), Value::String(kind.as_str().to_string()));
+    fields.insert("sender".to_string(), Value::String(sender.clone()));
+    if let Some(ref slug) = agent {
+        fields.insert("agent".to_string(), Value::String(slug.clone()));
+    }
+    fields.insert("body".to_string(), Value::String(body.clone()));
+    let op = WriteOp::SetTimed {
+        path: message_path,
+        fields,
+        timestamps: vec![("createdAt".to_string(), now)],
+        mask: None,
+        server_timestamps: Vec::new(),
+        precondition: Some(Precondition::Exists(false)),
+    };
+    let record = MessageRecord {
+        cursor,
+        id: cursor.to_string(),
+        kind,
+        sender,
+        agent,
+        body,
+        created_at: now,
+        attachment_ids: Vec::new(),
+    };
+    Ok((op, record))
+}
+
+fn reap_in_memory(
+    channel_id: &str,
+    channel: &mut ChannelRecord,
+    now: SystemTime,
+    now_ms: i64,
+    active_waiters: &HashSet<String>,
+    max_reap: usize,
+) -> Result<(Vec<WriteOp>, Vec<MessageRecord>), StoreError> {
+    let expired_keys = collect_expired_keys(&channel.members, now_ms, active_waiters, max_reap);
+    let mut writes = Vec::new();
+    let mut timed_out = Vec::new();
+    for key in expired_keys {
+        if channel.message_count >= MAX_MESSAGES_PER_CHANNEL {
+            break;
+        }
+        let Some(member) = channel.members.remove(&key) else {
+            continue;
+        };
+        let cursor = channel.next_cursor + 1;
+        channel.next_cursor = cursor;
+        channel.message_count += 1;
+        let (op, record) = build_event_write(
+            channel_id,
+            cursor,
+            MessageKind::Timeout,
+            member.sender,
+            member.agent,
+            String::new(),
+            now,
+        )?;
+        writes.push(op);
+        timed_out.push(record);
+    }
+    Ok((writes, timed_out))
+}
+
+/// Joins `(sender, agent)` into `channels/{channel}.members` inside one Firestore transaction:
+/// reaps up to [`MAX_REAP_PER_TX`] expired non-waiter members, refreshes and returns
+/// [`JoinOutcome::AlreadyJoined`] if already present, or evicts the oldest member at the 50-slot
+/// cap, appends a `kind: "join"` event, inserts the member lease, and returns
+/// [`JoinOutcome::Joined`].
+// arch: writes channel at channels/{channel}
+// arch: writes message at channels/{channel}/messages/{seq}
+pub async fn join_member(
+    firestore: &Firestore,
+    channel_id: &str,
+    sender: &str,
+    agent: Option<&str>,
+    note: &str,
+    now: SystemTime,
+    active_waiters: &HashSet<String>,
+) -> Result<JoinOutcome, StoreError> {
+    if !is_valid_channel_id(channel_id) {
+        return Ok(JoinOutcome::NotFound);
+    }
+    validate_presence_identity(sender, agent, note)?;
+
+    let channel_path = checked_channel_path(channel_id)?;
+    let key = member_key(sender, agent);
+    let now_ms = system_time_to_ms(now);
+    let new_expires_at = channel_expiry_from(now);
+    let sender_owned = sender.to_string();
+    let agent_owned = agent.map(String::from);
+    let note_owned = note.to_string();
+
+    let outcome = firestore
+        .run_transaction(12, |tx| {
+            let channel_path = channel_path.clone();
+            let key = key.clone();
+            let sender = sender_owned.clone();
+            let agent = agent_owned.clone();
+            let note = note_owned.clone();
+            let active_waiters = active_waiters.clone();
+            async move {
+                let Some(doc) = tx.get_raw(&channel_path).await? else {
+                    return Ok(JoinOutcome::NotFound);
+                };
+                let mut channel = decode_channel(&doc)?;
+                if channel.expires_at <= now {
+                    return Ok(JoinOutcome::Expired {
+                        expires_at: channel.expires_at,
+                    });
+                }
+
+                let (reap_writes, timed_out) = reap_in_memory(
+                    channel_id,
+                    &mut channel,
+                    now,
+                    now_ms,
+                    &active_waiters,
+                    MAX_REAP_PER_TX,
+                )?;
+
+                if let Some(existing) = channel.members.get_mut(&key) {
+                    existing.last_seen_ms = now_ms;
+                    let member_snapshot = existing.clone();
+                    let mut channel_fields = Map::new();
+                    let mut mask = vec!["members".to_string(), "expiresAt".to_string()];
+                    channel_fields.insert(
+                        "members".to_string(),
+                        encode_members_map(&channel.members),
+                    );
+                    if !timed_out.is_empty() {
+                        channel_fields.insert("nextCursor".to_string(), json!(channel.next_cursor));
+                        channel_fields
+                            .insert("messageCount".to_string(), json!(channel.message_count));
+                        mask.push("nextCursor".to_string());
+                        mask.push("messageCount".to_string());
+                    }
+                    tx.push(WriteOp::SetTimed {
+                        path: channel_path,
+                        fields: channel_fields,
+                        timestamps: vec![("expiresAt".to_string(), new_expires_at)],
+                        mask: Some(mask),
+                        server_timestamps: Vec::new(),
+                        precondition: None,
+                    });
+                    for op in reap_writes {
+                        tx.push(op);
+                    }
+                    channel.expires_at = new_expires_at;
+                    return Ok(JoinOutcome::AlreadyJoined {
+                        channel,
+                        member: member_snapshot,
+                        timed_out,
+                    });
+                }
+
+                if channel.message_count >= MAX_MESSAGES_PER_CHANNEL {
+                    // Leave the channel untouched so a failed join never drops an expired peer.
+                    return Ok(JoinOutcome::ChannelFull);
+                }
+
+                evict_oldest_member(&mut channel.members, &active_waiters);
+                let cursor = channel.next_cursor + 1;
+                channel.next_cursor = cursor;
+                channel.message_count += 1;
+                let (join_op, message) = build_event_write(
+                    channel_id,
+                    cursor,
+                    MessageKind::Join,
+                    sender.clone(),
+                    agent.clone(),
+                    note.clone(),
+                    now,
+                )?;
+                channel.members.insert(
+                    key,
+                    ChannelMember {
+                        sender,
+                        agent,
+                        last_seen_ms: now_ms,
+                        join_cursor: cursor,
+                        joined_at_ms: now_ms,
+                        join_body: note,
+                    },
+                );
+
+                let mut channel_fields = Map::new();
+                channel_fields.insert("nextCursor".to_string(), json!(channel.next_cursor));
+                channel_fields.insert("messageCount".to_string(), json!(channel.message_count));
+                channel_fields.insert(
+                    "members".to_string(),
+                    encode_members_map(&channel.members),
+                );
+                tx.push(WriteOp::SetTimed {
+                    path: channel_path,
+                    fields: channel_fields,
+                    timestamps: vec![("expiresAt".to_string(), new_expires_at)],
+                    mask: Some(vec![
+                        "nextCursor".to_string(),
+                        "messageCount".to_string(),
+                        "members".to_string(),
+                        "expiresAt".to_string(),
+                    ]),
+                    server_timestamps: Vec::new(),
+                    precondition: None,
+                });
+                for op in reap_writes {
+                    tx.push(op);
+                }
+                tx.push(join_op);
+
+                channel.expires_at = new_expires_at;
+                Ok(JoinOutcome::Joined {
+                    channel,
+                    message,
+                    timed_out,
+                })
+            }
+        })
+        .await?;
+    Ok(outcome)
+}
+
+/// Removes `(sender, agent)` from `channels/{channel}.members` if present and always appends a
+/// `kind: "leave"` event so explicit sign-offs are recorded even across restarts.
+// arch: writes channel at channels/{channel}
+// arch: writes message at channels/{channel}/messages/{seq}
+pub async fn leave_member(
+    firestore: &Firestore,
+    channel_id: &str,
+    sender: &str,
+    agent: Option<&str>,
+    note: &str,
+    now: SystemTime,
+) -> Result<AppendOutcome, StoreError> {
+    if !is_valid_channel_id(channel_id) {
+        return Ok(AppendOutcome::NotFound);
+    }
+    validate_presence_identity(sender, agent, note)?;
+
+    let channel_path = checked_channel_path(channel_id)?;
+    let key = member_key(sender, agent);
+    let new_expires_at = channel_expiry_from(now);
+    let sender_owned = sender.to_string();
+    let agent_owned = agent.map(String::from);
+    let note_owned = note.to_string();
+
+    let outcome = firestore
+        .run_transaction(12, |tx| {
+            let channel_path = channel_path.clone();
+            let key = key.clone();
+            let sender = sender_owned.clone();
+            let agent = agent_owned.clone();
+            let note = note_owned.clone();
+            async move {
+                let Some(doc) = tx.get_raw(&channel_path).await? else {
+                    return Ok(AppendOutcome::NotFound);
+                };
+                let mut channel = decode_channel(&doc)?;
+                if channel.expires_at <= now {
+                    return Ok(AppendOutcome::Expired {
+                        expires_at: channel.expires_at,
+                    });
+                }
+                if channel.message_count >= MAX_MESSAGES_PER_CHANNEL {
+                    return Ok(AppendOutcome::ChannelFull);
+                }
+
+                let removed = channel.members.remove(&key).is_some();
+                let cursor = channel.next_cursor + 1;
+                channel.next_cursor = cursor;
+                channel.message_count += 1;
+                let (leave_op, message) = build_event_write(
+                    channel_id,
+                    cursor,
+                    MessageKind::Leave,
+                    sender,
+                    agent,
+                    note,
+                    now,
+                )?;
+
+                let mut channel_fields = Map::new();
+                channel_fields.insert("nextCursor".to_string(), json!(channel.next_cursor));
+                channel_fields.insert("messageCount".to_string(), json!(channel.message_count));
+                let mut mask = vec![
+                    "nextCursor".to_string(),
+                    "messageCount".to_string(),
+                    "expiresAt".to_string(),
+                ];
+                if removed {
+                    channel_fields.insert(
+                        "members".to_string(),
+                        encode_members_map(&channel.members),
+                    );
+                    mask.push("members".to_string());
+                }
+                tx.push(WriteOp::SetTimed {
+                    path: channel_path,
+                    fields: channel_fields,
+                    timestamps: vec![("expiresAt".to_string(), new_expires_at)],
+                    mask: Some(mask),
+                    server_timestamps: Vec::new(),
+                    precondition: None,
+                });
+                tx.push(leave_op);
+
+                channel.expires_at = new_expires_at;
+                Ok(AppendOutcome::Appended { channel, message })
+            }
+        })
+        .await?;
+    Ok(outcome)
+}
+
+/// Refreshes `members[key].lastSeenMs = now` only when `members[key]` exists and
+/// `now - lastSeen >= stale_after`.
+// arch: writes channel at channels/{channel}
+pub async fn touch_member_if_stale(
+    firestore: &Firestore,
+    channel_id: &str,
+    sender: &str,
+    agent: Option<&str>,
+    now: SystemTime,
+    stale_after: Duration,
+) -> Result<bool, StoreError> {
+    if !is_valid_channel_id(channel_id) {
+        return Ok(false);
+    }
+    if sender.is_empty() || sender.chars().count() > MAX_SENDER_CHARS {
+        return Ok(false);
+    }
+    if agent.is_some_and(|slug| !is_valid_agent_slug(slug)) {
+        return Ok(false);
+    }
+    let channel_path = checked_channel_path(channel_id)?;
+    let key = member_key(sender, agent);
+    let now_ms = system_time_to_ms(now);
+    let threshold_ms = i64::try_from(stale_after.as_millis()).unwrap_or(i64::MAX);
+    let new_expires_at = channel_expiry_from(now);
+
+    let updated = firestore
+        .run_transaction(12, |tx| {
+            let channel_path = channel_path.clone();
+            let key = key.clone();
+            async move {
+                let Some(doc) = tx.get_raw(&channel_path).await? else {
+                    return Ok(false);
+                };
+                let mut channel = decode_channel(&doc)?;
+                if channel.expires_at <= now {
+                    return Ok(false);
+                }
+                let Some(member) = channel.members.get_mut(&key) else {
+                    return Ok(false);
+                };
+                if now_ms.saturating_sub(member.last_seen_ms) < threshold_ms {
+                    return Ok(false);
+                }
+                member.last_seen_ms = now_ms;
+                let mut channel_fields = Map::new();
+                channel_fields.insert(
+                    "members".to_string(),
+                    encode_members_map(&channel.members),
+                );
+                tx.push(WriteOp::SetTimed {
+                    path: channel_path,
+                    fields: channel_fields,
+                    timestamps: vec![("expiresAt".to_string(), new_expires_at)],
+                    mask: Some(vec!["members".to_string(), "expiresAt".to_string()]),
+                    server_timestamps: Vec::new(),
+                    precondition: None,
+                });
+                Ok(true)
+            }
+        })
+        .await?;
+    Ok(updated)
+}
+
+/// Reaps up to `max_reap` (hard-capped at [`MAX_REAP_PER_TX`]) expired non-waiter members in one
+/// optimistic transaction, emitting `kind: "timeout"` events with empty bodies and stopping cleanly
+/// at [`MAX_MESSAGES_PER_CHANNEL`].
+// arch: writes channel at channels/{channel}
+// arch: writes message at channels/{channel}/messages/{seq}
+pub async fn reap_expired_members(
+    firestore: &Firestore,
+    channel_id: &str,
+    now: SystemTime,
+    active_waiters: &HashSet<String>,
+    max_reap: usize,
+) -> Result<ReapOutcome, StoreError> {
+    if !is_valid_channel_id(channel_id) || max_reap == 0 {
+        return Ok(ReapOutcome {
+            channel: None,
+            timed_out: Vec::new(),
+        });
+    }
+    let cap = max_reap.min(MAX_REAP_PER_TX);
+    let channel_path = checked_channel_path(channel_id)?;
+    let now_ms = system_time_to_ms(now);
+
+    let outcome = firestore
+        .run_transaction(12, |tx| {
+            let channel_path = channel_path.clone();
+            let active_waiters = active_waiters.clone();
+            async move {
+                let Some(doc) = tx.get_raw(&channel_path).await? else {
+                    return Ok(ReapOutcome {
+                        channel: None,
+                        timed_out: Vec::new(),
+                    });
+                };
+                let mut channel = decode_channel(&doc)?;
+                if channel.expires_at <= now {
+                    return Ok(ReapOutcome {
+                        channel: Some(channel),
+                        timed_out: Vec::new(),
+                    });
+                }
+
+                let (reap_writes, timed_out) =
+                    reap_in_memory(channel_id, &mut channel, now, now_ms, &active_waiters, cap)?;
+                if timed_out.is_empty() {
+                    return Ok(ReapOutcome {
+                        channel: Some(channel),
+                        timed_out,
+                    });
+                }
+
+                let mut channel_fields = Map::new();
+                channel_fields.insert("nextCursor".to_string(), json!(channel.next_cursor));
+                channel_fields.insert("messageCount".to_string(), json!(channel.message_count));
+                channel_fields.insert(
+                    "members".to_string(),
+                    encode_members_map(&channel.members),
+                );
+                tx.push(WriteOp::SetTimed {
+                    path: channel_path,
+                    fields: channel_fields,
+                    timestamps: Vec::new(),
+                    mask: Some(vec![
+                        "nextCursor".to_string(),
+                        "messageCount".to_string(),
+                        "members".to_string(),
+                    ]),
+                    server_timestamps: Vec::new(),
+                    precondition: None,
+                });
+                for op in reap_writes {
+                    tx.push(op);
+                }
+                Ok(ReapOutcome {
+                    channel: Some(channel),
+                    timed_out,
+                })
+            }
+        })
+        .await?;
+    Ok(outcome)
 }
 
 /// Records file attachment metadata transactionally, enforcing `fileCount <= 100` and refreshing
@@ -1008,11 +1855,18 @@ pub async fn record_file(
                 let next_file_count = channel.file_count + 1;
                 let mut channel_fields = Map::new();
                 channel_fields.insert("fileCount".to_string(), json!(next_file_count));
+                let mut mask = vec!["fileCount".to_string(), "expiresAt".to_string()];
+                let sender_key = member_key(&file.sender, file.agent.as_deref());
+                if let Some(member) = channel.members.get_mut(&sender_key) {
+                    member.last_seen_ms = system_time_to_ms(now);
+                    channel_fields.insert("members".to_string(), encode_members_map(&channel.members));
+                    mask.push("members".to_string());
+                }
                 tx.push(WriteOp::SetTimed {
                     path: channel_path,
                     fields: channel_fields,
                     timestamps: vec![("expiresAt".to_string(), new_expires_at)],
-                    mask: Some(vec!["fileCount".to_string(), "expiresAt".to_string()]),
+                    mask: Some(mask),
                     server_timestamps: Vec::new(),
                     precondition: None,
                 });
@@ -1807,6 +2661,46 @@ pub(crate) mod test_support {
             .expect("set channel fileCount");
     }
 
+    /// Updates a channel's `messageCount` directly using an owner client (for cap tests).
+    pub async fn set_channel_message_count(owner: &Firestore, channel_id: &str, count: i64) {
+        let mut fields = Map::new();
+        fields.insert("messageCount".to_string(), json!(count));
+        owner
+            .patch_with_timestamps(
+                &format!("{CHANNELS_COLLECTION}/{channel_id}"),
+                fields,
+                Vec::new(),
+                WriteOptions {
+                    mask: Some(vec!["messageCount".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("set channel messageCount");
+    }
+
+    /// Seeds a channel's `members` map directly using an owner client (for cap/reap tests).
+    pub async fn set_channel_members(
+        owner: &Firestore,
+        channel_id: &str,
+        members: &BTreeMap<String, ChannelMember>,
+    ) {
+        let mut fields = Map::new();
+        fields.insert("members".to_string(), encode_members_map(members));
+        owner
+            .patch_with_timestamps(
+                &format!("{CHANNELS_COLLECTION}/{channel_id}"),
+                fields,
+                Vec::new(),
+                WriteOptions {
+                    mask: Some(vec!["members".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("set channel members");
+    }
+
     /// Attempts to delete a sandbox pass document (used to assert live-pass deletes fail 403).
     pub async fn try_delete_pass(fs: &Firestore, pass_id: &str) -> Result<(), Error> {
         fs.delete(&format!("{PASSES_COLLECTION}/{pass_id}"), None)
@@ -1891,6 +2785,47 @@ mod tests {
     #[should_panic(expected = "invalid sandbox pass id")]
     fn pass_path_rejects_empty_pass() {
         let _ = pass_path("");
+    }
+
+    #[test]
+    fn member_key_is_deterministic_and_separates_sender_and_agent() {
+        let a = member_key("Terrain builder", Some("codex"));
+        let b = member_key("Terrain builder", Some("codex"));
+        let c = member_key("Terrain builder", Some("antigravity"));
+        let d = member_key("Terrain builder", None);
+        let e = member_key("Terrain builder\x01\x00", Some("codex"));
+        assert_eq!(a, b);
+        assert!(a.starts_with("m_"));
+        assert_eq!(a.len(), 26);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
+        assert_ne!(a, e);
+        assert_ne!(member_key("a", Some("bc")), member_key("ab", Some("c")));
+    }
+
+    #[test]
+    fn decode_message_treats_omitted_kind_as_message_and_rejects_unknown_kind() {
+        let mut fields = Map::new();
+        fields.insert("cursor".to_string(), json!(1));
+        fields.insert("sender".to_string(), Value::String("Codex".to_string()));
+        fields.insert("body".to_string(), Value::String("Legacy".to_string()));
+        let legacy = Document {
+            name: "projects/p/databases/(default)/documents/channels/c/messages/1".to_string(),
+            path: "channels/c/messages/1".to_string(),
+            fields,
+            create_time: None,
+            update_time: None,
+        };
+        assert_eq!(decode_message(&legacy).unwrap().kind, MessageKind::Message);
+
+        let mut bad = legacy.clone();
+        bad.fields
+            .insert("kind".to_string(), Value::String("kick".to_string()));
+        assert!(decode_message(&bad).is_err());
+
+        let mut non_str = legacy;
+        non_str.fields.insert("kind".to_string(), json!(7));
+        assert!(decode_message(&non_str).is_err());
     }
 
     #[test]

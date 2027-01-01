@@ -174,6 +174,80 @@ describe("store rules", () => {
     assert.equal(await assertSucceeds(server.getDoc(expiredPath)), undefined);
   });
 
+  it("enforces optional members map type and <= 50 cap on channels", async () => {
+    const server = env.custom("server", {});
+    const chanId = "p".repeat(22);
+    const chanPath = `channels/${chanId}`;
+
+    // Non-map members values are rejected.
+    for (const badMembers of ["not-a-map", ["a"], 42, true, null]) {
+      await assertFails(server.setDoc(chanPath, validChannel({ members: badMembers })));
+    }
+
+    const makeMembers = (count) => {
+      const out = {};
+      for (let i = 0; i < count; i += 1) {
+        out[`m_${i.toString(16).padStart(24, "0")}`] = {
+          sender: `Agent ${i}`,
+          agent: "codex",
+          lastSeenMs: 1_700_000_000_000 + i,
+          joinCursor: i + 1,
+          joinedAtMs: 1_700_000_000_000,
+          joinBody: "Joining Reverie",
+        };
+      }
+      return out;
+    };
+
+    // 51 entries rejected.
+    await assertFails(server.setDoc(chanPath, validChannel({ members: makeMembers(51) })));
+
+    // Empty map and 50 entries accepted.
+    await assertSucceeds(server.setDoc(chanPath, validChannel({ members: {} })));
+    await assertSucceeds(server.setDoc(chanPath, validChannel({ members: makeMembers(50) })));
+    assert.equal(
+      Object.keys((await assertSucceeds(server.getDoc(chanPath)))?.members ?? {}).length,
+      50,
+    );
+  });
+
+  it("enforces optional kind enum, empty event bodies, and live-delete denial on messages", async () => {
+    const server = env.custom("server", {});
+    const chanId = "k".repeat(22);
+    const chanPath = `channels/${chanId}`;
+
+    await assertSucceeds(server.setDoc(chanPath, validChannel()));
+
+    // Omitted kind succeeds for backwards compatibility.
+    await assertSucceeds(server.setDoc(`${chanPath}/messages/1`, validMessage({ cursor: 1 })));
+
+    // All four allowed kind values succeed, including empty bodies for join/leave/timeout.
+    await assertSucceeds(
+      server.setDoc(`${chanPath}/messages/2`, validMessage({ cursor: 2, kind: "message" })),
+    );
+    await assertSucceeds(
+      server.setDoc(`${chanPath}/messages/3`, validMessage({ cursor: 3, kind: "join", body: "" })),
+    );
+    await assertSucceeds(
+      server.setDoc(`${chanPath}/messages/4`, validMessage({ cursor: 4, kind: "leave", body: "" })),
+    );
+    await assertSucceeds(
+      server.setDoc(`${chanPath}/messages/5`, validMessage({ cursor: 5, kind: "timeout", body: "" })),
+    );
+
+    // Invalid kind values are rejected.
+    for (const badKind of ["", "kick", "JOIN", "system", null, 123]) {
+      await assertFails(
+        server.setDoc(`${chanPath}/messages/6`, validMessage({ cursor: 6, kind: badKind })),
+      );
+    }
+
+    // Live delete stays strictly denied across message and presence event kinds.
+    for (const seq of [1, 2, 3, 4, 5]) {
+      await assertFails(server.deleteDoc(`${chanPath}/messages/${seq}`));
+    }
+  });
+
   it("enforces server-only messages with byte cap, sender/agent limits, and expired-or-orphan delete", async () => {
     const server = env.custom("server", {});
     const chanId = "m".repeat(22);

@@ -1,7 +1,7 @@
 //! Channel HTTP API, bounded cursor long-poll waits, live `Here now` presence,
 //! bounded sweeper, root/channel guide negotiation, and guarded `POST /feedback`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,14 +25,17 @@ use crate::guides::{
     channel_markdown, channel_placeholder_html, link_header_value, root_markdown, HereEntry,
 };
 use crate::store::{
-    is_valid_agent_slug, is_valid_channel_id, is_valid_file_id, rfc3339_from_system_time,
-    AppendOutcome, ChannelRecord, FileRecord, MessageRecord, NewMessage, Store, StoreError,
+    is_valid_agent_slug, is_valid_channel_id, is_valid_file_id, member_key,
+    rfc3339_from_system_time, system_time_from_ms, system_time_to_ms, AppendOutcome, ChannelRecord,
+    FileRecord, JoinOutcome, MessageKind, MessageRecord, NewMessage, Store, StoreError,
     DEFAULT_SWEEP_LIMIT, MAX_ATTACHMENTS_PER_MESSAGE, MAX_MESSAGES_PER_CHANNEL, MAX_MESSAGE_BYTES,
-    MAX_SENDER_CHARS, MAX_TOPIC_CHARS,
+    MAX_PRESENCE_NOTE_CHARS, MAX_REAP_PER_TX, MAX_SENDER_CHARS, MAX_TOPIC_CHARS,
+    MEMBER_IDLE_TIMEOUT_MS, MEMBER_STALE_REFRESH_AFTER,
 };
 use crate::uploads::{Uploads, BLOB_PRUNE_GRACE_SECS};
 
 const MAX_CREATE_BODY_BYTES: usize = 4096;
+const MAX_PRESENCE_NOTE_BYTES: usize = MAX_PRESENCE_NOTE_CHARS * 4;
 const MAX_FEEDBACK_BODY_BYTES: usize = 16_384;
 const MAX_FEEDBACK_UTF16_UNITS: usize = 4000;
 const DEFAULT_WAIT_SECS: u64 = 25;
@@ -381,6 +384,24 @@ impl ChannelHub {
         self.live_for(channel_id).notify.clone()
     }
 
+    /// Snapshot of deterministic member keys for open wait connections on `channel_id`.
+    ///
+    /// Lazy reaping checks this set so a member holding an active wait connection is never timed out.
+    pub fn active_waiter_keys(&self, channel_id: &str) -> HashSet<String> {
+        let live = {
+            let map = self.channels.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(channel_id).cloned()
+        };
+        let Some(live) = live else {
+            return HashSet::new();
+        };
+        let waiters = live.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        waiters
+            .values()
+            .map(|w| member_key(&w.name, w.agent.as_deref()))
+            .collect()
+    }
+
     /// Snapshot of participants currently waiting on `channel_id`, deduplicated and sorted.
     pub fn here_now(&self, channel_id: &str) -> Vec<HereEntry> {
         let live = {
@@ -486,6 +507,7 @@ pub(crate) struct AttachmentResponse {
 struct PostMessageResponse {
     cursor: i64,
     id: String,
+    kind: &'static str,
     sender: String,
     agent: Option<String>,
     created_at: String,
@@ -493,8 +515,32 @@ struct PostMessageResponse {
 }
 
 #[derive(Serialize)]
+struct JoinResponse {
+    cursor: i64,
+    id: String,
+    kind: &'static str,
+    sender: String,
+    agent: Option<String>,
+    body: String,
+    created_at: String,
+    already_joined: bool,
+}
+
+#[derive(Serialize)]
+struct LeaveResponse {
+    cursor: i64,
+    id: String,
+    kind: &'static str,
+    sender: String,
+    agent: Option<String>,
+    body: String,
+    created_at: String,
+}
+
+#[derive(Serialize)]
 struct MessageResponse {
     cursor: i64,
+    kind: &'static str,
     sender: String,
     agent: Option<String>,
     body: String,
@@ -532,6 +578,87 @@ fn attachments_for(
         .collect()
 }
 
+fn normalize_presence_note(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if ch == '\r' || ch == '\n' {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = ch == ' ';
+        }
+    }
+    out.trim().to_string()
+}
+
+fn merge_here(channel: &ChannelRecord, waiters: &[HereEntry], now: SystemTime) -> Vec<HereEntry> {
+    let now_ms = system_time_to_ms(now);
+    let mut unique: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    for entry in waiters {
+        unique.insert((entry.name.clone(), entry.agent.clone()));
+    }
+    for member in channel.members.values() {
+        if member.last_seen_ms.saturating_add(MEMBER_IDLE_TIMEOUT_MS) > now_ms {
+            unique.insert((member.sender.clone(), member.agent.clone()));
+        }
+    }
+    unique
+        .into_iter()
+        .map(|(name, agent)| HereEntry { name, agent })
+        .collect()
+}
+
+fn next_expiry_wait(
+    channel: &ChannelRecord,
+    now_ms: i64,
+    active_waiters: &HashSet<String>,
+) -> Option<(i64, Duration)> {
+    if channel.message_count >= MAX_MESSAGES_PER_CHANNEL {
+        return None;
+    }
+    let expiry_ms = channel.next_non_waiter_expiry_ms(active_waiters)?;
+    let diff_ms = expiry_ms.saturating_sub(now_ms);
+    if diff_ms <= 0 {
+        Some((expiry_ms, Duration::ZERO))
+    } else {
+        Some((expiry_ms, Duration::from_millis(diff_ms as u64)))
+    }
+}
+
+async fn maybe_reap_expired(
+    state: &AppState,
+    mut channel: ChannelRecord,
+    origin: &str,
+) -> Result<ChannelRecord, Response<Body>> {
+    let now = state.now();
+    let now_ms = system_time_to_ms(now);
+    let active_waiters = state.hub.active_waiter_keys(&channel.id);
+    if channel.message_count >= MAX_MESSAGES_PER_CHANNEL
+        || !channel.has_expired_non_waiter(now_ms, &active_waiters)
+    {
+        return Ok(channel);
+    }
+    let outcome = match state
+        .store
+        .reap_expired_members(&channel.id, now, &active_waiters, MAX_REAP_PER_TX)
+        .await
+    {
+        Ok(out) => out,
+        Err(err) => return Err(store_error_response(err, origin)),
+    };
+    if !outcome.timed_out.is_empty() {
+        state.hub.notify(&channel.id);
+    }
+    if let Some(updated) = outcome.channel {
+        channel = updated;
+    }
+    Ok(channel)
+}
+
 fn format_messages_text(
     origin: &str,
     channel_id: &str,
@@ -541,29 +668,72 @@ fn format_messages_text(
     let mut out = String::new();
     for msg in messages {
         let ts = rfc3339_from_system_time(msg.created_at);
-        match &msg.agent {
-            Some(agent) => out.push_str(&format!("[{ts} #{}] {} ({agent}):\n", msg.cursor, msg.sender)),
-            None => out.push_str(&format!("[{ts} #{}] {}:\n", msg.cursor, msg.sender)),
-        }
-        out.push_str(&msg.body);
-        if !msg.body.is_empty() && !msg.body.ends_with('\n') {
-            out.push('\n');
-        }
-        for att_id in &msg.attachment_ids {
-            match files_map.get(att_id) {
-                Some(file) => out.push_str(&format!(
-                    "Attachment: {} ({}, {}) -> {origin}/c/{channel_id}/files/{}\n",
-                    file.filename,
-                    format_byte_size(file.size),
-                    file.content_type,
-                    file.id
-                )),
-                None => out.push_str(&format!(
-                    "Attachment: {att_id} -> {origin}/c/{channel_id}/files/{att_id}\n"
-                )),
+        match msg.kind {
+            MessageKind::Message => {
+                match &msg.agent {
+                    Some(agent) => {
+                        out.push_str(&format!("[{ts} #{}] {} ({agent}):\n", msg.cursor, msg.sender))
+                    }
+                    None => out.push_str(&format!("[{ts} #{}] {}:\n", msg.cursor, msg.sender)),
+                }
+                out.push_str(&msg.body);
+                if !msg.body.is_empty() && !msg.body.ends_with('\n') {
+                    out.push('\n');
+                }
+                for att_id in &msg.attachment_ids {
+                    match files_map.get(att_id) {
+                        Some(file) => out.push_str(&format!(
+                            "Attachment: {} ({}, {}) -> {origin}/c/{channel_id}/files/{}\n",
+                            file.filename,
+                            format_byte_size(file.size),
+                            file.content_type,
+                            file.id
+                        )),
+                        None => out.push_str(&format!(
+                            "Attachment: {att_id} -> {origin}/c/{channel_id}/files/{att_id}\n"
+                        )),
+                    }
+                }
+                out.push_str("---\n");
+            }
+            MessageKind::Join | MessageKind::Leave | MessageKind::Timeout => {
+                let actor = match &msg.agent {
+                    Some(agent) => format!("{} ({agent})", msg.sender),
+                    None => msg.sender.clone(),
+                };
+                match msg.kind {
+                    MessageKind::Join => {
+                        let note = normalize_presence_note(&msg.body);
+                        if note.is_empty() {
+                            out.push_str(&format!("[{ts} #{}] * {actor} entered\n", msg.cursor));
+                        } else {
+                            out.push_str(&format!(
+                                "[{ts} #{}] * {actor} entered — {note}\n",
+                                msg.cursor
+                            ));
+                        }
+                    }
+                    MessageKind::Leave => {
+                        let note = normalize_presence_note(&msg.body);
+                        if note.is_empty() {
+                            out.push_str(&format!("[{ts} #{}] * {actor} left\n", msg.cursor));
+                        } else {
+                            out.push_str(&format!(
+                                "[{ts} #{}] * {actor} left — {note}\n",
+                                msg.cursor
+                            ));
+                        }
+                    }
+                    MessageKind::Timeout => {
+                        out.push_str(&format!(
+                            "[{ts} #{}] * {actor} left (timed out)\n",
+                            msg.cursor
+                        ));
+                    }
+                    MessageKind::Message => unreachable!(),
+                }
             }
         }
-        out.push_str("---\n");
     }
     out
 }
@@ -865,6 +1035,10 @@ pub async fn get_channel_handler(
         Ok(ch) => ch,
         Err(resp) => return resp,
     };
+    let channel = match maybe_reap_expired(&state, channel, &origin).await {
+        Ok(ch) => ch,
+        Err(resp) => return resp,
+    };
 
     let guide_path = format!("/c/{}/guide.md", channel.id);
     let links = link_header_value(&guide_path);
@@ -877,7 +1051,7 @@ pub async fn get_channel_handler(
             .body(Body::from(channel_placeholder_html(&channel.id)))
             .expect("channel placeholder html")
     } else {
-        let here = state.hub.here_now(&channel.id);
+        let here = merge_here(&channel, &state.hub.here_now(&channel.id), state.now());
         let body = channel_markdown(&origin, &channel, &here);
         Response::builder()
             .status(StatusCode::OK)
@@ -905,7 +1079,11 @@ pub async fn get_channel_guide_handler(
         Ok(ch) => ch,
         Err(resp) => return resp,
     };
-    let here = state.hub.here_now(&channel.id);
+    let channel = match maybe_reap_expired(&state, channel, &origin).await {
+        Ok(ch) => ch,
+        Err(resp) => return resp,
+    };
+    let here = merge_here(&channel, &state.hub.here_now(&channel.id), state.now());
     let body = channel_markdown(&origin, &channel, &here);
     let guide_path = format!("/c/{}/guide.md", channel.id);
     let mut resp = Response::builder()
@@ -919,6 +1097,307 @@ pub async fn get_channel_guide_handler(
         *resp.body_mut() = Body::empty();
     }
     resp
+}
+
+async fn parse_presence_request(
+    req: Request,
+    origin: &str,
+) -> Result<(String, Option<String>, String), Response<Body>> {
+    let sender = match header_text(req.headers(), "x-sender") {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return Err(markdown_error(
+                StatusCode::BAD_REQUEST,
+                "Header `X-Sender` is required.",
+                Some("Pass your display name in `X-Sender` (1..=80 characters)."),
+                origin,
+                None,
+            ));
+        }
+        Err(msg) => {
+            return Err(markdown_error(
+                StatusCode::BAD_REQUEST,
+                &msg,
+                None,
+                origin,
+                None,
+            ));
+        }
+    };
+    if sender.chars().count() > MAX_SENDER_CHARS {
+        return Err(markdown_error(
+            StatusCode::BAD_REQUEST,
+            "Header `X-Sender` exceeds 80 characters.",
+            None,
+            origin,
+            None,
+        ));
+    }
+
+    let agent = match header_text(req.headers(), "x-agent") {
+        Ok(v) => v,
+        Err(msg) => {
+            return Err(markdown_error(
+                StatusCode::BAD_REQUEST,
+                &msg,
+                None,
+                origin,
+                None,
+            ));
+        }
+    };
+    if let Some(ref slug) = agent {
+        if !is_valid_agent_slug(slug) {
+            return Err(markdown_error(
+                StatusCode::BAD_REQUEST,
+                "Header `X-Agent` must be a lowercase slug matching `^[a-z0-9][a-z0-9_-]{0,31}$`.",
+                Some("Examples: antigravity, codex, claude-code, gemini-cli, cursor, person."),
+                origin,
+                None,
+            ));
+        }
+    }
+
+    let content_len = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    if content_len.is_some_and(|n| n > MAX_PRESENCE_NOTE_BYTES) {
+        return Err(markdown_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Presence note exceeds the 500-character limit.",
+            Some("Keep optional join/leave notes to 500 characters or fewer."),
+            origin,
+            None,
+        ));
+    }
+
+    let bytes = match to_bytes(req.into_body(), MAX_PRESENCE_NOTE_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return Err(markdown_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Presence note exceeds the 500-character limit.",
+                Some("Keep optional join/leave notes to 500 characters or fewer."),
+                origin,
+                None,
+            ));
+        }
+    };
+    let raw_note = match std::str::from_utf8(&bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            return Err(markdown_error(
+                StatusCode::BAD_REQUEST,
+                "Presence note must be valid UTF-8 plain text.",
+                None,
+                origin,
+                None,
+            ));
+        }
+    };
+    let note = normalize_presence_note(raw_note);
+    if note.chars().count() > MAX_PRESENCE_NOTE_CHARS {
+        return Err(markdown_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Presence note exceeds the 500-character limit.",
+            Some("Keep optional join/leave notes to 500 characters or fewer."),
+            origin,
+            None,
+        ));
+    }
+    Ok((sender, agent, note))
+}
+
+/// `POST /c/{id}/join` — explicitly enters a channel, recording a durable Firestore member lease
+/// and emitting a `kind: "join"` event (or returning `200 OK` with `already_joined: true` when
+/// already active).
+pub async fn post_join_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response<Body> {
+    state.maybe_spawn_sweep();
+    let origin = request_origin(req.headers());
+    if !is_valid_channel_id(&id) {
+        return markdown_error(
+            StatusCode::NOT_FOUND,
+            "Channel not found.",
+            Some("The channel ID format is not valid."),
+            &origin,
+            None,
+        );
+    }
+
+    let client = client_key(req.headers(), socket_addr_from(&req));
+    if let Some(retry_after) = state.post_limiter.check(&client) {
+        return markdown_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Message rate limit reached.",
+            Some("Wait briefly before joining again."),
+            &origin,
+            Some(retry_after),
+        );
+    }
+
+    let (sender, agent, note) = match parse_presence_request(req, &origin).await {
+        Ok(vals) => vals,
+        Err(resp) => return resp,
+    };
+
+    let now = state.now();
+    let active_waiters = state.hub.active_waiter_keys(&id);
+    let outcome = match state
+        .store
+        .join_member(&id, &sender, agent.as_deref(), &note, now, &active_waiters)
+        .await
+    {
+        Ok(out) => out,
+        Err(err) => return store_error_response(err, &origin),
+    };
+
+    match outcome {
+        JoinOutcome::NotFound => markdown_error(
+            StatusCode::NOT_FOUND,
+            "Channel not found.",
+            None,
+            &origin,
+            None,
+        ),
+        JoinOutcome::Expired { expires_at } => markdown_error(
+            StatusCode::GONE,
+            "This channel has expired after 7 days of inactivity.",
+            Some(&format!("Expired at {}.", rfc3339_from_system_time(expires_at))),
+            &origin,
+            None,
+        ),
+        JoinOutcome::ChannelFull => markdown_error(
+            StatusCode::CONFLICT,
+            "This channel has reached its 2,000-message limit.",
+            Some("Create a fresh channel with `POST /channels` to continue."),
+            &origin,
+            None,
+        ),
+        JoinOutcome::Joined { message, .. } => {
+            state.hub.notify(&id);
+            let cursor_str = message.cursor.to_string();
+            let payload = JoinResponse {
+                cursor: message.cursor,
+                id: message.id,
+                kind: MessageKind::Join.as_str(),
+                sender: message.sender,
+                agent: message.agent,
+                body: message.body,
+                created_at: rfc3339_from_system_time(message.created_at),
+                already_joined: false,
+            };
+            json_response(StatusCode::CREATED, &payload, &[("x-cursor", cursor_str)])
+        }
+        JoinOutcome::AlreadyJoined {
+            member, timed_out, ..
+        } => {
+            if !timed_out.is_empty() {
+                state.hub.notify(&id);
+            }
+            let cursor_str = member.join_cursor.to_string();
+            let payload = JoinResponse {
+                cursor: member.join_cursor,
+                id: member.join_cursor.to_string(),
+                kind: MessageKind::Join.as_str(),
+                sender: member.sender,
+                agent: member.agent,
+                body: member.join_body,
+                created_at: rfc3339_from_system_time(system_time_from_ms(member.joined_at_ms)),
+                already_joined: true,
+            };
+            json_response(StatusCode::OK, &payload, &[("x-cursor", cursor_str)])
+        }
+    }
+}
+
+/// `POST /c/{id}/leave` — removes any durable member lease and always appends a `kind: "leave"`
+/// event so explicit sign-offs are recorded even across restarts.
+pub async fn post_leave_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response<Body> {
+    state.maybe_spawn_sweep();
+    let origin = request_origin(req.headers());
+    if !is_valid_channel_id(&id) {
+        return markdown_error(
+            StatusCode::NOT_FOUND,
+            "Channel not found.",
+            Some("The channel ID format is not valid."),
+            &origin,
+            None,
+        );
+    }
+
+    let client = client_key(req.headers(), socket_addr_from(&req));
+    if let Some(retry_after) = state.post_limiter.check(&client) {
+        return markdown_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Message rate limit reached.",
+            Some("Wait briefly before leaving again."),
+            &origin,
+            Some(retry_after),
+        );
+    }
+
+    let (sender, agent, note) = match parse_presence_request(req, &origin).await {
+        Ok(vals) => vals,
+        Err(resp) => return resp,
+    };
+
+    let now = state.now();
+    let outcome = match state
+        .store
+        .leave_member(&id, &sender, agent.as_deref(), &note, now)
+        .await
+    {
+        Ok(out) => out,
+        Err(err) => return store_error_response(err, &origin),
+    };
+
+    match outcome {
+        AppendOutcome::NotFound => markdown_error(
+            StatusCode::NOT_FOUND,
+            "Channel not found.",
+            None,
+            &origin,
+            None,
+        ),
+        AppendOutcome::Expired { expires_at } => markdown_error(
+            StatusCode::GONE,
+            "This channel has expired after 7 days of inactivity.",
+            Some(&format!("Expired at {}.", rfc3339_from_system_time(expires_at))),
+            &origin,
+            None,
+        ),
+        AppendOutcome::ChannelFull => markdown_error(
+            StatusCode::CONFLICT,
+            "This channel has reached its 2,000-message limit.",
+            Some("Create a fresh channel with `POST /channels` to continue."),
+            &origin,
+            None,
+        ),
+        AppendOutcome::Appended { message, .. } => {
+            state.hub.notify(&id);
+            let cursor_str = message.cursor.to_string();
+            let payload = LeaveResponse {
+                cursor: message.cursor,
+                id: message.id,
+                kind: MessageKind::Leave.as_str(),
+                sender: message.sender,
+                agent: message.agent,
+                body: message.body,
+                created_at: rfc3339_from_system_time(message.created_at),
+            };
+            json_response(StatusCode::CREATED, &payload, &[("x-cursor", cursor_str)])
+        }
+    }
 }
 
 /// `POST /c/{id}/messages` — accepts raw Markdown/plain text up to 64 KB with `X-Sender`,
@@ -1071,6 +1550,7 @@ pub async fn post_message_handler(
         .append_message(
             &id,
             NewMessage {
+                kind: MessageKind::Message,
                 sender,
                 agent,
                 body,
@@ -1112,6 +1592,7 @@ pub async fn post_message_handler(
             let payload = PostMessageResponse {
                 cursor: message.cursor,
                 id: message.id,
+                kind: message.kind.as_str(),
                 sender: message.sender,
                 agent: message.agent,
                 created_at: rfc3339_from_system_time(message.created_at),
@@ -1251,8 +1732,42 @@ pub async fn get_messages_handler(
         (state.hub.notifier_for(&channel.id), None)
     };
 
+    // Register the waiter before reaping so a returning member with an open wait never times out.
+    let mut channel = match maybe_reap_expired(&state, channel, &origin).await {
+        Ok(ch) => ch,
+        Err(resp) => return resp,
+    };
+
+    if let Some(ref my_name) = params.name {
+        let my_key = member_key(my_name, params.agent.as_deref());
+        let now = state.now();
+        let now_ms = system_time_to_ms(now);
+        if channel.is_member_stale(&my_key, now_ms, MEMBER_STALE_REFRESH_AFTER) {
+            match state
+                .store
+                .touch_member_if_stale(
+                    &channel.id,
+                    my_name,
+                    params.agent.as_deref(),
+                    now,
+                    MEMBER_STALE_REFRESH_AFTER,
+                )
+                .await
+            {
+                Ok(true) => {
+                    if let Some(member) = channel.members.get_mut(&my_key) {
+                        member.last_seen_ms = now_ms;
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => return store_error_response(err, &origin),
+            }
+        }
+    }
+
     let deadline = tokio::time::Instant::now() + Duration::from_secs(params.wait_secs);
     let mut cursor = params.after;
+    let mut stalled_expiry_ms: Option<i64> = None;
     let visible: Vec<MessageRecord>;
 
     loop {
@@ -1290,10 +1805,60 @@ pub async fn get_messages_handler(
         }
 
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let active_waiters = state.hub.active_waiter_keys(&channel.id);
+        let now_ms = system_time_to_ms(state.now());
+        let (sleep_dur, woke_for_expiry) = match next_expiry_wait(&channel, now_ms, &active_waiters)
+        {
+            Some((expiry_ms, wait))
+                if stalled_expiry_ms != Some(expiry_ms) && wait < remaining =>
+            {
+                (wait, Some(expiry_ms))
+            }
+            _ => (remaining, None),
+        };
+
         tokio::select! {
-            _ = notified => {}
-            _ = tokio::time::sleep(remaining) => {
-                // One final check after timeout guards against a last-moment commit before returning.
+            _ = notified => {
+                stalled_expiry_ms = None;
+                match state.store.get_channel(&channel.id).await {
+                    Ok(Some(fresh)) => {
+                        channel = match maybe_reap_expired(&state, fresh, &origin).await {
+                            Ok(ch) => ch,
+                            Err(resp) => return resp,
+                        };
+                    }
+                    Ok(None) => {}
+                    Err(err) => return store_error_response(err, &origin),
+                }
+            }
+            _ = tokio::time::sleep(sleep_dur) => {
+                if let Some(expiry_ms) = woke_for_expiry {
+                    let after_ms = system_time_to_ms(state.now());
+                    if after_ms < expiry_ms {
+                        // Injected clock did not advance across expiry; avoid spinning until deadline.
+                        stalled_expiry_ms = Some(expiry_ms);
+                    } else {
+                        let before_next = channel.next_non_waiter_expiry_ms(&active_waiters);
+                        channel = match maybe_reap_expired(&state, channel, &origin).await {
+                            Ok(ch) => ch,
+                            Err(resp) => return resp,
+                        };
+                        let after_waiters = state.hub.active_waiter_keys(&channel.id);
+                        let after_next = channel.next_non_waiter_expiry_ms(&after_waiters);
+                        stalled_expiry_ms = if after_next == before_next && after_next == Some(expiry_ms) {
+                            Some(expiry_ms)
+                        } else {
+                            None
+                        };
+                    }
+                    continue;
+                }
+
+                // Final reap + check after deadline guards against a last-moment timeout or commit.
+                channel = match maybe_reap_expired(&state, channel, &origin).await {
+                    Ok(ch) => ch,
+                    Err(resp) => return resp,
+                };
                 let last_check = match state
                     .store
                     .list_messages_after(&channel.id, cursor, MAX_MESSAGES_PER_CHANNEL as u32)
@@ -1318,6 +1883,35 @@ pub async fn get_messages_handler(
         }
     }
 
+    if params.wait_secs > 0 {
+        if let Some(ref my_name) = params.name {
+            let my_key = member_key(my_name, params.agent.as_deref());
+            let now = state.now();
+            let now_ms = system_time_to_ms(now);
+            if channel.is_member_stale(&my_key, now_ms, MEMBER_STALE_REFRESH_AFTER) {
+                match state
+                    .store
+                    .touch_member_if_stale(
+                        &channel.id,
+                        my_name,
+                        params.agent.as_deref(),
+                        now,
+                        MEMBER_STALE_REFRESH_AFTER,
+                    )
+                    .await
+                {
+                    Ok(true) => {
+                        if let Some(member) = channel.members.get_mut(&my_key) {
+                            member.last_seen_ms = now_ms;
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(err) => return store_error_response(err, &origin),
+                }
+            }
+        }
+    }
+
     let all_att_ids: Vec<String> = visible
         .iter()
         .flat_map(|m| m.attachment_ids.iter().cloned())
@@ -1331,7 +1925,7 @@ pub async fn get_messages_handler(
         }
     };
 
-    let here = state.hub.here_now(&channel.id);
+    let here = merge_here(&channel, &state.hub.here_now(&channel.id), state.now());
     let cursor_str = cursor.to_string();
 
     if params.text_format {
@@ -1355,6 +1949,7 @@ pub async fn get_messages_handler(
             .into_iter()
             .map(|m| MessageResponse {
                 cursor: m.cursor,
+                kind: m.kind.as_str(),
                 sender: m.sender,
                 agent: m.agent,
                 body: m.body,

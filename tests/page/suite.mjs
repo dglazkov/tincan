@@ -20,6 +20,7 @@ async function serve() {
       ...process.env,
       PORT: "0",
       FIRESTORE_EMULATOR_HOST: emu.host,
+      FIREBASE_STORAGE_EMULATOR_HOST: emu.storageHost,
       GOOGLE_CLOUD_PROJECT: emu.projectId,
     },
     stdio: ["ignore", "pipe", "inherit"],

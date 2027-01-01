@@ -3,6 +3,7 @@
 //!
 //! This is the only module in Tin Can that imports or touches `crux/store`'s `Firestore`.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,14 +14,25 @@ use store::{
     SandboxConfig, Storage, TokenSource, WriteOp, WriteOptions,
 };
 
+use crate::uploads::Uploads;
+
 /// Firestore collection holding shared multi-agent channels.
 pub const CHANNELS_COLLECTION: &str = "channels";
 
 /// Firestore subcollection holding cursor-ordered messages under a channel.
 pub const MESSAGES_SUBCOLLECTION: &str = "messages";
 
+/// Firestore subcollection holding file attachment metadata under a channel.
+pub const FILES_SUBCOLLECTION: &str = "files";
+
 /// Firestore collection holding short-lived `/v/{pass}/*` HTML artifact passes.
 pub const PASSES_COLLECTION: &str = "sandbox_passes";
+
+/// Default sandbox Hosting hostname serving untrusted HTML previews.
+pub const DEFAULT_SANDBOX_HOST: &str = "tincan-c26f9d-content.web.app";
+
+/// Default Tin Can app origin allowed to frame sandboxed previews.
+pub const DEFAULT_APP_ORIGIN: &str = "https://tincan.lab.glazkov.ai";
 
 /// Default project ID used when talking to a local emulator without explicit project env vars.
 const DEFAULT_PROJECT_ID: &str = "tincan-c26f9d";
@@ -32,6 +44,13 @@ pub const CHANNEL_TTL: Duration = Duration::from_secs(168 * 3600);
 /// (`expiresAt <= request.time + duration.value(168, 'h')`) never reject slight NTP drift.
 const CHANNEL_TTL_SKEW_MARGIN: Duration = Duration::from_secs(30);
 
+/// Lifetime for sandboxed HTML preview passes (12 hours).
+pub const PASS_TTL: Duration = Duration::from_secs(12 * 3600);
+
+/// Clock-skew safety margin subtracted from pass `expiresAt` so both Firestore rules and
+/// `sandbox_router`'s 12-hour TTL check accept slight clock drift.
+const PASS_TTL_SKEW_MARGIN: Duration = Duration::from_secs(30);
+
 /// Maximum channel topic length in Unicode scalar values.
 pub const MAX_TOPIC_CHARS: usize = 200;
 
@@ -41,9 +60,17 @@ pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 /// Maximum number of messages retained in one channel.
 pub const MAX_MESSAGES_PER_CHANNEL: i64 = 2000;
 
-/// Maximum number of files permitted in one channel (enforced across `#9`).
-#[allow(dead_code)]
+/// Maximum number of files permitted in one channel.
 pub const MAX_FILES_PER_CHANNEL: i64 = 100;
+
+/// Maximum sanitized filename length in characters.
+pub const MAX_FILENAME_CHARS: usize = 200;
+
+/// Maximum MIME content type length in characters.
+pub const MAX_CONTENT_TYPE_CHARS: usize = 128;
+
+/// Maximum file attachment size in bytes (16 MiB).
+pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Maximum sender display name length in Unicode scalar values.
 pub const MAX_SENDER_CHARS: usize = 80;
@@ -151,12 +178,97 @@ impl Store {
         list_messages_after(&self.firestore, channel_id, after, limit).await
     }
 
+    pub async fn record_file(
+        &self,
+        channel_id: &str,
+        file: NewFile,
+        now: SystemTime,
+    ) -> Result<RecordFileOutcome, StoreError> {
+        record_file(&self.firestore, channel_id, file, now).await
+    }
+
+    pub async fn get_file(
+        &self,
+        channel_id: &str,
+        file_id: &str,
+    ) -> Result<Option<FileRecord>, StoreError> {
+        get_file(&self.firestore, channel_id, file_id).await
+    }
+
+    pub async fn get_files_map(
+        &self,
+        channel_id: &str,
+        file_ids: &[String],
+    ) -> Result<HashMap<String, FileRecord>, StoreError> {
+        get_files_map(&self.firestore, channel_id, file_ids).await
+    }
+
+    pub async fn create_sandbox_pass(
+        &self,
+        sha256: &str,
+        file_name: Option<&str>,
+        content_type: Option<&str>,
+        now: SystemTime,
+    ) -> Result<(String, SystemTime), StoreError> {
+        let expires_at = pass_expiry_from(now);
+        let (pass, _) = create_sandbox_pass_with_meta(
+            &self.firestore,
+            sha256,
+            file_name,
+            content_type,
+            expires_at,
+        )
+        .await?;
+        Ok((pass, expires_at))
+    }
+
     pub async fn sweep_expired(
         &self,
         now: SystemTime,
         limit: usize,
     ) -> Result<SweepReport, StoreError> {
         sweep_expired(&self.firestore, now, limit).await
+    }
+
+    pub async fn list_live_blob_hashes(
+        &self,
+        now: SystemTime,
+    ) -> Result<HashSet<String>, StoreError> {
+        list_live_blob_hashes(&self.firestore, now).await
+    }
+
+    pub fn sandbox_router_from_env(
+        &self,
+        uploads: &Uploads,
+        blob_prefix: &str,
+    ) -> Result<(String, server::Router), String> {
+        let webapp_config = std::env::var("FIREBASE_WEBAPP_CONFIG").ok();
+        let sandbox_host = resolve_sandbox_host(webapp_config.as_deref())?;
+        let router = sandbox_router_with_prefix(
+            sandbox_host.clone(),
+            vec![DEFAULT_APP_ORIGIN.to_string()],
+            Arc::new(self.firestore.clone()),
+            uploads.storage_arc(),
+            blob_prefix,
+        );
+        Ok((sandbox_host, router))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sandbox_router_with_host(
+        &self,
+        sandbox_host: &str,
+        app_origins: Vec<String>,
+        uploads: &Uploads,
+        blob_prefix: &str,
+    ) -> server::Router {
+        sandbox_router_with_prefix(
+            sandbox_host.to_string(),
+            app_origins,
+            Arc::new(self.firestore.clone()),
+            uploads.storage_arc(),
+            blob_prefix,
+        )
     }
 }
 
@@ -168,11 +280,52 @@ pub struct ChannelRecord {
     pub next_cursor: i64,
     #[allow(dead_code)]
     pub message_count: i64,
-    #[allow(dead_code)]
     pub file_count: i64,
     pub expires_at: SystemTime,
     #[allow(dead_code)]
     pub created_at: Option<SystemTime>,
+}
+
+/// Decoded metadata for one file document at `channels/{channel}/files/{file}`.
+#[derive(Clone, Debug)]
+pub struct FileRecord {
+    pub id: String,
+    pub sha256: String,
+    pub filename: String,
+    pub content_type: String,
+    pub size: u64,
+    #[allow(dead_code)]
+    pub sender: String,
+    #[allow(dead_code)]
+    pub agent: Option<String>,
+    #[allow(dead_code)]
+    pub created_at: SystemTime,
+}
+
+/// Input payload for recording uploaded file metadata inside a Firestore transaction.
+#[derive(Clone, Debug)]
+pub struct NewFile {
+    pub sha256: String,
+    pub filename: String,
+    pub content_type: String,
+    pub size: u64,
+    pub sender: String,
+    pub agent: Option<String>,
+}
+
+/// Outcome of a transactional [`record_file`] attempt.
+#[derive(Clone, Debug)]
+pub enum RecordFileOutcome {
+    Recorded {
+        #[allow(dead_code)]
+        channel: ChannelRecord,
+        file: FileRecord,
+    },
+    NotFound,
+    Expired {
+        expires_at: SystemTime,
+    },
+    TooManyFiles,
 }
 
 /// Decoded message document at `channels/{channel}/messages/{seq}`.
@@ -216,6 +369,7 @@ pub enum AppendOutcome {
 pub struct SweepReport {
     pub channels_deleted: usize,
     pub messages_deleted: usize,
+    pub files_deleted: usize,
     pub passes_deleted: usize,
 }
 
@@ -349,6 +503,19 @@ fn checked_message_path(channel_id: &str, cursor: i64) -> Result<String, StoreEr
     ))
 }
 
+fn checked_file_path(channel_id: &str, file_id: &str) -> Result<String, StoreError> {
+    if !is_valid_file_id(file_id) {
+        return Err(StoreError::Said(
+            404,
+            format!("invalid file id: {file_id:?}"),
+        ));
+    }
+    Ok(format!(
+        "{}/{FILES_SUBCOLLECTION}/{file_id}",
+        checked_channel_path(channel_id)?
+    ))
+}
+
 fn checked_pass_path(pass: &str) -> Result<String, StoreError> {
     if !is_valid_pass_id(pass) {
         return Err(StoreError::Said(
@@ -377,6 +544,87 @@ fn is_valid_sha256(sha256: &str) -> bool {
 
 fn channel_expiry_from(now: SystemTime) -> SystemTime {
     now + CHANNEL_TTL.saturating_sub(CHANNEL_TTL_SKEW_MARGIN)
+}
+
+fn pass_expiry_from(now: SystemTime) -> SystemTime {
+    now + PASS_TTL.saturating_sub(PASS_TTL_SKEW_MARGIN)
+}
+
+fn resolve_sandbox_host(webapp_config: Option<&str>) -> Result<String, String> {
+    if let Some(raw) = non_empty(webapp_config) {
+        let parsed: Value = serde_json::from_str(raw)
+            .map_err(|err| format!("FIREBASE_WEBAPP_CONFIG is invalid JSON: {err}"))?;
+        if let Some(host) = parsed
+            .get("sandboxHost")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(host.to_string());
+        }
+    }
+    Ok(DEFAULT_SANDBOX_HOST.to_string())
+}
+
+fn decode_file(doc: &Document) -> Result<FileRecord, StoreError> {
+    let id = doc.id().to_string();
+    let sha256 = doc
+        .fields
+        .get("sha256")
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_sha256(s))
+        .ok_or_else(|| StoreError::Unreached(format!("file {} missing valid sha256", doc.path)))?
+        .to_string();
+    let filename = doc
+        .fields
+        .get("filename")
+        .and_then(Value::as_str)
+        .unwrap_or("file")
+        .to_string();
+    let content_type = doc
+        .fields
+        .get("contentType")
+        .and_then(Value::as_str)
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let size = doc
+        .fields
+        .get("size")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            doc.fields
+                .get("size")
+                .and_then(Value::as_i64)
+                .and_then(|n| u64::try_from(n).ok())
+        })
+        .unwrap_or(0);
+    let sender = doc
+        .fields
+        .get("sender")
+        .and_then(Value::as_str)
+        .unwrap_or("anonymous")
+        .to_string();
+    let agent = doc
+        .fields
+        .get("agent")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let created_at = doc
+        .fields
+        .get("createdAt")
+        .and_then(Value::as_str)
+        .and_then(parse_rfc3339_system_time)
+        .unwrap_or(UNIX_EPOCH);
+    Ok(FileRecord {
+        id,
+        sha256,
+        filename,
+        content_type,
+        size,
+        sender,
+        agent,
+        created_at,
+    })
 }
 
 fn decode_channel(doc: &Document) -> Result<ChannelRecord, StoreError> {
@@ -675,19 +923,190 @@ pub async fn list_messages_after(
     docs.iter().map(decode_message).collect()
 }
 
-/// Sweeps expired channels (with their messages) and expired sandbox passes using `now`,
-/// removing at most `limit` channels and `limit` passes per call.
+/// Records file attachment metadata transactionally, enforcing `fileCount <= 100` and refreshing
+/// the channel's `expiresAt` (`now + 168h` minus clock-skew margin).
+// arch: writes channel at channels/{channel}
+// arch: writes channel-file at channels/{channel}/files/{file}
+pub async fn record_file(
+    firestore: &Firestore,
+    channel_id: &str,
+    file: NewFile,
+    now: SystemTime,
+) -> Result<RecordFileOutcome, StoreError> {
+    if !is_valid_channel_id(channel_id) {
+        return Ok(RecordFileOutcome::NotFound);
+    }
+    if !is_valid_sha256(&file.sha256) {
+        return Err(StoreError::Said(
+            400,
+            format!("not a SHA-256 hash: {:?}", file.sha256),
+        ));
+    }
+    if file.filename.is_empty() || file.filename.chars().count() > MAX_FILENAME_CHARS {
+        return Err(StoreError::Said(
+            400,
+            format!("filename must be 1..={MAX_FILENAME_CHARS} characters"),
+        ));
+    }
+    if file.content_type.is_empty() || file.content_type.chars().count() > MAX_CONTENT_TYPE_CHARS {
+        return Err(StoreError::Said(
+            400,
+            format!("contentType must be 1..={MAX_CONTENT_TYPE_CHARS} characters"),
+        ));
+    }
+    if file.size == 0 || file.size > MAX_FILE_BYTES {
+        return Err(StoreError::Said(
+            413,
+            format!("file size must be 1..={MAX_FILE_BYTES} bytes"),
+        ));
+    }
+    if file.sender.is_empty() || file.sender.chars().count() > MAX_SENDER_CHARS {
+        return Err(StoreError::Said(
+            400,
+            format!("sender must be 1..={MAX_SENDER_CHARS} characters"),
+        ));
+    }
+    if let Some(agent) = &file.agent {
+        if !is_valid_agent_slug(agent) {
+            return Err(StoreError::Said(
+                400,
+                format!("invalid agent slug: {agent:?}"),
+            ));
+        }
+    }
+
+    let channel_path = checked_channel_path(channel_id)?;
+    let file_id = format!("f_{}", new_sandbox_pass_name()?);
+    let file_path = checked_file_path(channel_id, &file_id)?;
+    let new_expires_at = channel_expiry_from(now);
+
+    let outcome = firestore
+        .run_transaction(12, |tx| {
+            let channel_path = channel_path.clone();
+            let file_path = file_path.clone();
+            let file_id = file_id.clone();
+            let file = file.clone();
+            async move {
+                let Some(doc) = tx.get_raw(&channel_path).await? else {
+                    return Ok(RecordFileOutcome::NotFound);
+                };
+                let mut channel = decode_channel(&doc)?;
+                if channel.expires_at <= now {
+                    return Ok(RecordFileOutcome::Expired {
+                        expires_at: channel.expires_at,
+                    });
+                }
+                if channel.file_count >= MAX_FILES_PER_CHANNEL {
+                    return Ok(RecordFileOutcome::TooManyFiles);
+                }
+
+                let next_file_count = channel.file_count + 1;
+                let mut channel_fields = Map::new();
+                channel_fields.insert("fileCount".to_string(), json!(next_file_count));
+                tx.push(WriteOp::SetTimed {
+                    path: channel_path,
+                    fields: channel_fields,
+                    timestamps: vec![("expiresAt".to_string(), new_expires_at)],
+                    mask: Some(vec!["fileCount".to_string(), "expiresAt".to_string()]),
+                    server_timestamps: Vec::new(),
+                    precondition: None,
+                });
+
+                let mut file_fields = Map::new();
+                file_fields.insert("sha256".to_string(), Value::String(file.sha256.clone()));
+                file_fields.insert("filename".to_string(), Value::String(file.filename.clone()));
+                file_fields.insert(
+                    "contentType".to_string(),
+                    Value::String(file.content_type.clone()),
+                );
+                file_fields.insert("size".to_string(), json!(file.size));
+                file_fields.insert("sender".to_string(), Value::String(file.sender.clone()));
+                if let Some(agent) = &file.agent {
+                    file_fields.insert("agent".to_string(), Value::String(agent.clone()));
+                }
+                tx.push(WriteOp::SetTimed {
+                    path: file_path,
+                    fields: file_fields,
+                    timestamps: vec![("createdAt".to_string(), now)],
+                    mask: None,
+                    server_timestamps: Vec::new(),
+                    precondition: Some(Precondition::Exists(false)),
+                });
+
+                channel.file_count = next_file_count;
+                channel.expires_at = new_expires_at;
+                let record = FileRecord {
+                    id: file_id,
+                    sha256: file.sha256,
+                    filename: file.filename,
+                    content_type: file.content_type,
+                    size: file.size,
+                    sender: file.sender,
+                    agent: file.agent,
+                    created_at: now,
+                };
+                Ok(RecordFileOutcome::Recorded {
+                    channel,
+                    file: record,
+                })
+            }
+        })
+        .await?;
+    Ok(outcome)
+}
+
+/// Reads one channel file metadata document, returning `Ok(None)` when absent.
+// arch: reads channel-file at channels/{channel}/files/{file}
+pub async fn get_file(
+    firestore: &Firestore,
+    channel_id: &str,
+    file_id: &str,
+) -> Result<Option<FileRecord>, StoreError> {
+    if !is_valid_channel_id(channel_id) || !is_valid_file_id(file_id) {
+        return Ok(None);
+    }
+    let path = checked_file_path(channel_id, file_id)?;
+    match firestore.get_raw(&path).await? {
+        Some(doc) => Ok(Some(decode_file(&doc)?)),
+        None => Ok(None),
+    }
+}
+
+/// Resolves a deduplicated set of attachment file IDs for a channel into a lookup map.
+// arch: reads channel-file at channels/{channel}/files/{file}
+pub async fn get_files_map(
+    firestore: &Firestore,
+    channel_id: &str,
+    file_ids: &[String],
+) -> Result<HashMap<String, FileRecord>, StoreError> {
+    let mut map = HashMap::new();
+    let mut seen = HashSet::new();
+    for file_id in file_ids {
+        if !seen.insert(file_id.as_str()) {
+            continue;
+        }
+        if let Some(record) = get_file(firestore, channel_id, file_id).await? {
+            map.insert(file_id.clone(), record);
+        }
+    }
+    Ok(map)
+}
+
+/// Sweeps expired channels (with their messages and file records) and expired sandbox passes
+/// using `now`, removing at most `limit` channels and `limit` passes per call.
 pub async fn sweep_expired(
     firestore: &Firestore,
     now: SystemTime,
     limit: usize,
 ) -> Result<SweepReport, StoreError> {
     let cap = limit.max(1);
-    let (channels_deleted, messages_deleted) = sweep_expired_channels(firestore, now, cap).await?;
+    let (channels_deleted, messages_deleted, files_deleted) =
+        sweep_expired_channels(firestore, now, cap).await?;
     let passes_deleted = sweep_expired_passes(firestore, now, cap).await?;
     Ok(SweepReport {
         channels_deleted,
         messages_deleted,
+        files_deleted,
         passes_deleted,
     })
 }
@@ -698,7 +1117,7 @@ async fn sweep_expired_channels(
     firestore: &Firestore,
     now: SystemTime,
     limit: usize,
-) -> Result<(usize, usize), StoreError> {
+) -> Result<(usize, usize, usize), StoreError> {
     let mut expired_ids = Vec::new();
     let mut page_token: Option<String> = None;
     for _ in 0..MAX_SWEEP_SCAN_PAGES {
@@ -746,9 +1165,10 @@ async fn sweep_expired_channels(
 
     let mut channels_deleted = 0usize;
     let mut messages_deleted = 0usize;
+    let mut files_deleted = 0usize;
     for id in expired_ids {
-        let deleted_msgs = delete_channel_messages(firestore, &id).await?;
-        messages_deleted += deleted_msgs;
+        messages_deleted += delete_channel_messages(firestore, &id).await?;
+        files_deleted += delete_channel_files(firestore, &id).await?;
         let path = format!("{CHANNELS_COLLECTION}/{id}");
         match firestore.delete(&path, None).await {
             Ok(()) => channels_deleted += 1,
@@ -756,7 +1176,7 @@ async fn sweep_expired_channels(
             Err(err) => return Err(err.into()),
         }
     }
-    Ok((channels_deleted, messages_deleted))
+    Ok((channels_deleted, messages_deleted, files_deleted))
 }
 
 // arch: reads message at channels/{channel}/messages/{seq}
@@ -798,6 +1218,174 @@ async fn delete_channel_messages(
         }
     }
     Ok(total)
+}
+
+// arch: reads channel-file at channels/{channel}/files/{file}
+// arch: writes channel-file at channels/{channel}/files/{file}
+async fn delete_channel_files(
+    firestore: &Firestore,
+    channel_id: &str,
+) -> Result<usize, StoreError> {
+    let collection = format!("{CHANNELS_COLLECTION}/{channel_id}/{FILES_SUBCOLLECTION}");
+    let mut total = 0usize;
+    loop {
+        let page = firestore
+            .list_raw(
+                &collection,
+                ListOptions {
+                    page_size: Some(SWEEP_DELETE_BATCH),
+                    page_token: None,
+                    order_by: None,
+                    mask: Some(vec!["sha256".to_string()]),
+                },
+            )
+            .await?;
+        if page.docs.is_empty() {
+            break;
+        }
+        let writes: Vec<WriteOp> = page
+            .docs
+            .iter()
+            .map(|doc| WriteOp::Delete {
+                path: doc.path.clone(),
+                precondition: None,
+            })
+            .collect();
+        let batch_len = writes.len();
+        firestore.commit(writes).await?;
+        total += batch_len;
+        if page.next_page_token.is_none() && (batch_len as u32) < SWEEP_DELETE_BATCH {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+/// Lists every live `sha256` hash referenced by either any remaining `channels/{channel}/files/*`
+/// document OR any unexpired `sandbox_passes/*` document. Fails loudly rather than returning a
+/// partial set if pagination loops unexpectedly so orphan pruning never deletes live blobs.
+// arch: reads channel at channels/{channel}
+// arch: reads channel-file at channels/{channel}/files/{file}
+// arch: reads sandbox-pass at sandbox_passes/{pass}
+pub async fn list_live_blob_hashes(
+    firestore: &Firestore,
+    now: SystemTime,
+) -> Result<HashSet<String>, StoreError> {
+    let mut live = HashSet::new();
+
+    let mut ch_token: Option<String> = None;
+    let mut seen_ch_tokens = HashSet::new();
+    loop {
+        let page = firestore
+            .list_raw(
+                CHANNELS_COLLECTION,
+                ListOptions {
+                    page_size: Some(SWEEP_PAGE_SIZE),
+                    page_token: ch_token.clone(),
+                    order_by: None,
+                    mask: Some(vec!["expiresAt".to_string()]),
+                },
+            )
+            .await?;
+        for ch_doc in page.docs {
+            let files_col = format!("{CHANNELS_COLLECTION}/{}/{FILES_SUBCOLLECTION}", ch_doc.id());
+            let mut file_token: Option<String> = None;
+            let mut seen_file_tokens = HashSet::new();
+            loop {
+                let file_page = firestore
+                    .list_raw(
+                        &files_col,
+                        ListOptions {
+                            page_size: Some(SWEEP_PAGE_SIZE),
+                            page_token: file_token.clone(),
+                            order_by: None,
+                            mask: Some(vec!["sha256".to_string()]),
+                        },
+                    )
+                    .await?;
+                for file_doc in file_page.docs {
+                    if let Some(sha) = file_doc
+                        .fields
+                        .get("sha256")
+                        .and_then(Value::as_str)
+                        .filter(|s| is_valid_sha256(s))
+                    {
+                        live.insert(sha.to_string());
+                    }
+                }
+                match file_page.next_page_token {
+                    Some(next) if seen_file_tokens.insert(next.clone()) => {
+                        file_token = Some(next);
+                    }
+                    Some(_) => {
+                        return Err(StoreError::Unreached(format!(
+                            "repeated pagination token while scanning {files_col}"
+                        )));
+                    }
+                    None => break,
+                }
+            }
+        }
+        match page.next_page_token {
+            Some(next) if seen_ch_tokens.insert(next.clone()) => {
+                ch_token = Some(next);
+            }
+            Some(_) => {
+                return Err(StoreError::Unreached(
+                    "repeated pagination token while scanning channels".to_string(),
+                ));
+            }
+            None => break,
+        }
+    }
+
+    let mut pass_token: Option<String> = None;
+    let mut seen_pass_tokens = HashSet::new();
+    loop {
+        let page = firestore
+            .list_raw(
+                PASSES_COLLECTION,
+                ListOptions {
+                    page_size: Some(SWEEP_PAGE_SIZE),
+                    page_token: pass_token.clone(),
+                    order_by: None,
+                    mask: Some(vec!["sha256".to_string(), "expiresAt".to_string()]),
+                },
+            )
+            .await?;
+        for doc in page.docs {
+            let expired = doc
+                .fields
+                .get("expiresAt")
+                .and_then(Value::as_str)
+                .and_then(parse_rfc3339_system_time)
+                .is_some_and(|exp| exp <= now);
+            if expired {
+                continue;
+            }
+            if let Some(sha) = doc
+                .fields
+                .get("sha256")
+                .and_then(Value::as_str)
+                .filter(|s| is_valid_sha256(s))
+            {
+                live.insert(sha.to_string());
+            }
+        }
+        match page.next_page_token {
+            Some(next) if seen_pass_tokens.insert(next.clone()) => {
+                pass_token = Some(next);
+            }
+            Some(_) => {
+                return Err(StoreError::Unreached(
+                    "repeated pagination token while scanning sandbox_passes".to_string(),
+                ));
+            }
+            None => break,
+        }
+    }
+
+    Ok(live)
 }
 
 // arch: reads sandbox-pass at sandbox_passes/{pass}
@@ -875,7 +1463,9 @@ pub async fn get_sandbox_pass(
     Ok(firestore.get_raw(&path).await?)
 }
 
-/// Creates a short-lived sandbox pass document in Firestore, its `expiresAt` a timestamp, and returns its name with it.
+/// Creates a short-lived sandbox pass document in Firestore, its `expiresAt` a timestamp, and
+/// returns its name with it. Optional `file_name` and `content_type` are persisted for
+/// `store::sandbox_router`.
 ///
 /// The name is the only key to the pass's page at `/v/{pass}`: it is made here from 128 bits of system randomness,
 /// and never taken from the caller.
@@ -883,10 +1473,11 @@ pub async fn get_sandbox_pass(
 /// `firestore.rules` holds it to 12 hours where `firestore` is signed in as the custom user `server`. A service
 /// account skips the rules; `sandbox_router` refuses a pass of more than 12 hours whoever wrote it.
 // arch: writes sandbox-pass at sandbox_passes/{pass}
-#[allow(dead_code)]
-pub async fn create_sandbox_pass(
+pub async fn create_sandbox_pass_with_meta(
     firestore: &Firestore,
     sha256: &str,
+    file_name: Option<&str>,
+    content_type: Option<&str>,
     expires_at: SystemTime,
 ) -> Result<(String, Document), StoreError> {
     if !is_valid_sha256(sha256) {
@@ -899,6 +1490,24 @@ pub async fn create_sandbox_pass(
     let path = checked_pass_path(&pass)?;
     let mut fields = Map::new();
     fields.insert("sha256".to_string(), Value::String(sha256.to_string()));
+    if let Some(name) = file_name {
+        if name.is_empty() || name.chars().count() > MAX_FILENAME_CHARS {
+            return Err(StoreError::Said(
+                400,
+                format!("fileName must be 1..={MAX_FILENAME_CHARS} characters"),
+            ));
+        }
+        fields.insert("fileName".to_string(), Value::String(name.to_string()));
+    }
+    if let Some(ct) = content_type {
+        if ct.is_empty() || ct.chars().count() > MAX_CONTENT_TYPE_CHARS {
+            return Err(StoreError::Said(
+                400,
+                format!("contentType must be 1..={MAX_CONTENT_TYPE_CHARS} characters"),
+            ));
+        }
+        fields.insert("contentType".to_string(), Value::String(ct.to_string()));
+    }
     let doc = firestore
         .patch_with_timestamps(
             &path,
@@ -912,6 +1521,37 @@ pub async fn create_sandbox_pass(
         )
         .await?;
     Ok((pass, doc))
+}
+
+/// Builds the `Host`-verified `/v/{pass}/{*file}` router using env config (`FIREBASE_WEBAPP_CONFIG`
+/// `sandboxHost`, defaulting to `tincan-c26f9d-content.web.app`) and the given blob prefix.
+#[allow(dead_code)]
+pub fn sandbox_router_from_env(
+    firestore: Arc<Firestore>,
+    storage: Arc<Storage>,
+    blob_prefix: &str,
+) -> Result<server::Router, String> {
+    let webapp_config = std::env::var("FIREBASE_WEBAPP_CONFIG").ok();
+    let sandbox_host = resolve_sandbox_host(webapp_config.as_deref())?;
+    Ok(sandbox_router_with_prefix(
+        sandbox_host,
+        vec![DEFAULT_APP_ORIGIN.to_string()],
+        firestore,
+        storage,
+        blob_prefix,
+    ))
+}
+
+fn sandbox_router_with_prefix(
+    sandbox_host: String,
+    app_origins: Vec<String>,
+    firestore: Arc<Firestore>,
+    storage: Arc<Storage>,
+    blob_prefix: &str,
+) -> server::Router {
+    let mut cfg = SandboxConfig::new(sandbox_host, app_origins, firestore, storage);
+    cfg.blob_prefix = blob_prefix.to_string();
+    store::sandbox_router(cfg)
 }
 
 /// Builds the `Host`-verified `/v/{pass}/{*file}` router for untrusted HTML artifacts.
@@ -1085,6 +1725,38 @@ pub(crate) mod test_support {
             .expect("seed message");
     }
 
+    /// Seeds a file metadata document directly using an owner client (for tests simulating past expiry).
+    pub async fn seed_file(
+        owner: &Firestore,
+        channel_id: &str,
+        file_id: &str,
+        sha256: &str,
+        filename: &str,
+        content_type: &str,
+        size: u64,
+        created_at: SystemTime,
+    ) {
+        let mut fields = Map::new();
+        fields.insert("sha256".to_string(), Value::String(sha256.to_string()));
+        fields.insert("filename".to_string(), Value::String(filename.to_string()));
+        fields.insert(
+            "contentType".to_string(),
+            Value::String(content_type.to_string()),
+        );
+        fields.insert("size".to_string(), json!(size));
+        fields.insert("sender".to_string(), Value::String("Codex".to_string()));
+        fields.insert("agent".to_string(), Value::String("codex".to_string()));
+        owner
+            .patch_with_timestamps(
+                &format!("{CHANNELS_COLLECTION}/{channel_id}/{FILES_SUBCOLLECTION}/{file_id}"),
+                fields,
+                vec![("createdAt".to_string(), created_at)],
+                WriteOptions::default(),
+            )
+            .await
+            .expect("seed file");
+    }
+
     /// Seeds a sandbox pass directly using an owner client (for expired-pass sweep tests).
     pub async fn seed_pass_with_expiry(
         owner: &Firestore,
@@ -1103,6 +1775,34 @@ pub(crate) mod test_support {
             )
             .await
             .expect("seed pass");
+    }
+
+    pub fn owner_storage(host: &str, project: &str) -> Arc<Storage> {
+        Arc::new(Storage::emulator(host, format!("{project}.appspot.com")))
+    }
+
+    /// Updates a channel's `fileCount` directly using an owner client (for 100-file cap tests).
+    pub async fn set_channel_file_count(owner: &Firestore, channel_id: &str, count: i64) {
+        let mut fields = Map::new();
+        fields.insert("fileCount".to_string(), json!(count));
+        owner
+            .patch_with_timestamps(
+                &format!("{CHANNELS_COLLECTION}/{channel_id}"),
+                fields,
+                Vec::new(),
+                WriteOptions {
+                    mask: Some(vec!["fileCount".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("set channel fileCount");
+    }
+
+    /// Attempts to delete a sandbox pass document (used to assert live-pass deletes fail 403).
+    pub async fn try_delete_pass(fs: &Firestore, pass_id: &str) -> Result<(), Error> {
+        fs.delete(&format!("{PASSES_COLLECTION}/{pass_id}"), None)
+            .await
     }
 }
 

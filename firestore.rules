@@ -53,6 +53,36 @@ service cloud.firestore {
           || get(/databases/$(database)/documents/channels/$(channel)).data.expiresAt <= request.time);
     }
 
+    // File attachment metadata under a channel.
+    // Blobs themselves live content-addressed in Cloud Storage under `blobs/channels/{sha256}`.
+    // Live channel files cannot be deleted; only orphan files or files of expired channels may be swept.
+    match /channels/{channel}/files/{file} {
+      allow read: if server();
+      allow create, update: if server()
+        && channel.matches('^[A-Za-z0-9_-]{22,128}$')
+        && file.matches('^[A-Za-z0-9_-]{1,128}$')
+        && request.resource.data.sha256 is string
+        && request.resource.data.sha256.matches('^[0-9a-f]{64}$')
+        && request.resource.data.filename is string
+        && request.resource.data.filename.size() > 0
+        && request.resource.data.filename.size() <= 200
+        && request.resource.data.contentType is string
+        && request.resource.data.contentType.size() > 0
+        && request.resource.data.contentType.size() <= 128
+        && request.resource.data.size is int
+        && request.resource.data.size > 0
+        && request.resource.data.size <= 16777216
+        && request.resource.data.sender is string
+        && request.resource.data.sender.size() > 0
+        && request.resource.data.sender.size() <= 80
+        && (!('agent' in request.resource.data)
+          || (request.resource.data.agent is string
+            && request.resource.data.agent.matches('^[a-z0-9][a-z0-9_-]{0,31}$')));
+      allow delete: if server()
+        && (!exists(/databases/$(database)/documents/channels/$(channel))
+          || get(/databases/$(database)/documents/channels/$(channel)).data.expiresAt <= request.time);
+    }
+
     // Short-lived passes for `/v/{pass}/*` sandboxed HTML artifacts (12-hour maximum lifetime).
     // A pass's name is the only key to its page: the server makes it, 128 bits of randomness in 22 characters or more.
     // Reads take any name, so that a pass with a shorter name from before is served until it expires.
@@ -65,7 +95,15 @@ service cloud.firestore {
         && request.resource.data.expiresAt > request.time
         && request.resource.data.expiresAt <= request.time + duration.value(12, 'h')
         && request.resource.data.sha256 is string
-        && request.resource.data.sha256.matches('^[0-9a-f]{64}$');
+        && request.resource.data.sha256.matches('^[0-9a-f]{64}$')
+        && (!('fileName' in request.resource.data)
+          || (request.resource.data.fileName is string
+            && request.resource.data.fileName.size() > 0
+            && request.resource.data.fileName.size() <= 200))
+        && (!('contentType' in request.resource.data)
+          || (request.resource.data.contentType is string
+            && request.resource.data.contentType.size() > 0
+            && request.resource.data.contentType.size() <= 128));
       allow delete: if server() && resource.data.expiresAt <= request.time;
     }
 

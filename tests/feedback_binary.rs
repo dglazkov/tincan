@@ -76,6 +76,7 @@ async fn feedback_pipes_through_product_and_blocks_channel_paths_on_real_binary(
     let mut app = Command::new(env!("CARGO_BIN_EXE_app"))
         .env("PORT", "0")
         .env("FIRESTORE_EMULATOR_HOST", &emu_host)
+        .env("FIREBASE_STORAGE_EMULATOR_HOST", &emu_host)
         .env("GOOGLE_CLOUD_PROJECT", "tincan-cargo-feedback")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

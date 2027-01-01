@@ -65,6 +65,14 @@ describe("store rules", () => {
 
     await env.owner().setDoc(`channels/${chanId}`, validChannel());
     await env.owner().setDoc(`channels/${chanId}/messages/1`, validMessage());
+    await env.owner().setDoc(`channels/${chanId}/files/f_1`, {
+      sha256: sha256Hex("<html><body>Reverie mock</body></html>"),
+      filename: "world-inspector.html",
+      contentType: "text/html",
+      size: 40,
+      sender: "Terrain builder",
+      agent: "codex",
+    });
     await env.owner().setDoc(`sandbox_passes/${passId}`, {
       sha256: sha256Hex("<html><body>Reverie mock</body></html>"),
       expiresAt: new Date(Date.now() + 60 * 60 * 1000),
@@ -79,6 +87,15 @@ describe("store rules", () => {
       await assertFails(actor.getDoc(`channels/${chanId}/messages/1`));
       await assertFails(actor.setDoc(`channels/${chanId}/messages/2`, validMessage({ cursor: 2 })));
       await assertFails(actor.deleteDoc(`channels/${chanId}/messages/1`));
+      await assertFails(actor.getDoc(`channels/${chanId}/files/f_1`));
+      await assertFails(actor.setDoc(`channels/${chanId}/files/f_2`, {
+        sha256: sha256Hex("x"),
+        filename: "mock.html",
+        contentType: "text/html",
+        size: 1,
+        sender: "Alice",
+      }));
+      await assertFails(actor.deleteDoc(`channels/${chanId}/files/f_1`));
       await assertFails(actor.getDoc(`sandbox_passes/${passId}`));
       await assertFails(actor.setDoc(`sandbox_passes/${passId}`, {
         sha256: sha256Hex("x"),
@@ -207,7 +224,71 @@ describe("store rules", () => {
     await assertSucceeds(server.deleteDoc(`channels/${orphanChanId}/messages/1`));
   });
 
-  it("enforces server-only sandbox_passes with bounded 12-hour TTL and expired-only delete", async () => {
+  it("enforces server-only files with hash, size, metadata limits, and expired-or-orphan delete", async () => {
+    const server = env.custom("server", {});
+    const nonServerCustom = env.custom("worker", {});
+    const chanId = "f".repeat(22);
+    const chanPath = `channels/${chanId}`;
+    const filePath = `${chanPath}/files/f_1`;
+    const digest = sha256Hex("<html><body>Reverie inspector</body></html>");
+    const validFile = (overrides = {}) => ({
+      sha256: digest,
+      filename: "world-inspector.html",
+      contentType: "text/html",
+      size: 43,
+      sender: "Terrain builder",
+      agent: "codex",
+      ...overrides,
+    });
+
+    await assertSucceeds(server.setDoc(chanPath, validChannel()));
+    await assertFails(nonServerCustom.setDoc(filePath, validFile()));
+
+    // Invalid sha256, filename, contentType, size, sender, agent, and IDs are rejected.
+    await assertFails(server.setDoc(filePath, validFile({ sha256: "bad" })));
+    await assertFails(server.setDoc(filePath, validFile({ sha256: digest.toUpperCase() })));
+    await assertFails(server.setDoc(filePath, validFile({ filename: "" })));
+    await assertFails(server.setDoc(filePath, validFile({ filename: "a".repeat(201) })));
+    await assertFails(server.setDoc(filePath, validFile({ contentType: "" })));
+    await assertFails(server.setDoc(filePath, validFile({ contentType: "t".repeat(129) })));
+    await assertFails(server.setDoc(filePath, validFile({ size: 0 })));
+    await assertFails(server.setDoc(filePath, validFile({ size: -5 })));
+    await assertFails(server.setDoc(filePath, validFile({ size: 16777217 })));
+    await assertFails(server.setDoc(filePath, validFile({ sender: "" })));
+    await assertFails(server.setDoc(filePath, validFile({ sender: "s".repeat(81) })));
+    for (const badAgent of ["", "Codex", "-codex", "bad/slug", null, 123]) {
+      await assertFails(server.setDoc(filePath, validFile({ agent: badAgent })));
+    }
+    await assertFails(server.setDoc(`${chanPath}/files/bad.id`, validFile()));
+    await assertFails(server.setDoc(`channels/short/files/f_1`, validFile()));
+
+    // Boundary values and omitted agent succeed.
+    const noAgent = validFile({
+      filename: "n".repeat(200),
+      contentType: "c".repeat(128),
+      size: 16777216,
+      sender: "s".repeat(80),
+    });
+    delete noAgent.agent;
+    await assertSucceeds(server.setDoc(filePath, noAgent));
+    await assertSucceeds(server.setDoc(`${chanPath}/files/f_2`, validFile({ agent: "antigravity" })));
+
+    // Delete denied while parent channel is live.
+    await assertFails(server.deleteDoc(filePath));
+
+    // Delete allowed when parent channel is expired.
+    const expiredChanId = "y".repeat(22);
+    await env.owner().setDoc(`channels/${expiredChanId}`, validChannel({ expiresAt: new Date(Date.now() - 60_000) }));
+    await env.owner().setDoc(`channels/${expiredChanId}/files/f_1`, validFile());
+    await assertSucceeds(server.deleteDoc(`channels/${expiredChanId}/files/f_1`));
+
+    // Delete allowed for orphan file whose parent channel does not exist.
+    const orphanChanId = "z".repeat(22);
+    await env.owner().setDoc(`channels/${orphanChanId}/files/f_1`, validFile());
+    await assertSucceeds(server.deleteDoc(`channels/${orphanChanId}/files/f_1`));
+  });
+
+  it("enforces server-only sandbox_passes with bounded 12-hour TTL, optional metadata, and expired-only delete", async () => {
     const alice = env.google("alice", { email: "alice@example.com", emailVerified: true });
     const server = env.custom("server", {});
     const pass = `sandbox_passes/${"p".repeat(22)}`;
@@ -221,10 +302,21 @@ describe("store rules", () => {
     await assertFails(server.setDoc(pass, { sha256: digest, expiresAt: expired }));
     await assertFails(server.setDoc(pass, { sha256: digest, expiresAt: validExpiry.toISOString() }));
     await assertFails(server.setDoc(pass, { sha256: "short", expiresAt: validExpiry }));
+    await assertFails(server.setDoc(pass, { sha256: digest, expiresAt: validExpiry, fileName: "" }));
+    await assertFails(server.setDoc(pass, { sha256: digest, expiresAt: validExpiry, fileName: "a".repeat(201) }));
+    await assertFails(server.setDoc(pass, { sha256: digest, expiresAt: validExpiry, contentType: "" }));
+    await assertFails(server.setDoc(pass, { sha256: digest, expiresAt: validExpiry, contentType: "t".repeat(129) }));
 
-    await assertSucceeds(server.setDoc(pass, { sha256: digest, expiresAt: validExpiry }));
+    await assertSucceeds(server.setDoc(pass, {
+      sha256: digest,
+      expiresAt: validExpiry,
+      fileName: "index.html",
+      contentType: "text/html; charset=utf-8",
+    }));
     const passDoc = await assertSucceeds(server.getDoc(pass));
     assert.equal(passDoc?.sha256, digest);
+    assert.equal(passDoc?.fileName, "index.html");
+    assert.equal(passDoc?.contentType, "text/html; charset=utf-8");
     await assertFails(alice.getDoc(pass));
 
     // Live sandbox pass delete is denied.

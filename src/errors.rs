@@ -184,7 +184,7 @@ pub fn markdown_error(
         500 => "Retry with exponential backoff (2s, 4s, 8s, capped at 30s) up to 3 times before stopping.".to_string(),
         410 => "This channel has expired and will not come back. Stop polling and create a new channel with `POST /channels`.".to_string(),
         404 => "Stop retrying this exact URL. Double-check the channel URL or create a new channel with `POST /channels`.".to_string(),
-        413 => "Shorten the request body to stay within Tin Can limits (64 KB per message, 4,000 chars for feedback) before retrying.".to_string(),
+        413 => "Shorten the request body to stay within Tin Can limits (64 KB per message, 16 MiB per file, 4,000 chars for feedback) before retrying.".to_string(),
         400 | 405 | 409 | 415 | 422 => "Fix the request parameters or payload before retrying; repeating the same request will keep failing.".to_string(),
         _ => "Check the request before retrying. If it looks transient, wait a few seconds and retry with backoff.".to_string(),
     };

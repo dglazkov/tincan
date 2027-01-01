@@ -6,16 +6,19 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use server::{Bytes, Router, Site, Table};
 
 mod channel;
 mod errors;
+mod files;
 mod guides;
 mod store;
+mod uploads;
 
 use crate::channel::AppState;
 use crate::store::Store;
+use crate::uploads::{Uploads, CHANNEL_BLOB_PREFIX};
 
 const HTML: &str = "text/html; charset=utf-8";
 
@@ -64,6 +67,15 @@ pub(crate) fn build_router(
             "/c/{id}/messages",
             get(channel::get_messages_handler).post(channel::post_message_handler),
         )
+        .route("/c/{id}/files", post(files::upload_file_handler))
+        .route("/c/{id}/files/{file_id}", get(files::download_file_handler))
+        .route(
+            "/c/{id}/files/{file_id}/preview",
+            post(files::preview_file_handler),
+        )
+        .route("/v/{pass}", any(files::sandbox_proxy))
+        .route("/v/{pass}/", any(files::sandbox_proxy))
+        .route("/v/{pass}/{*file}", any(files::sandbox_proxy))
         .with_state(state);
 
     let products_outer = products.clone();
@@ -116,7 +128,17 @@ fn spawn_sweeper(state: AppState) {
 fn app() -> Result<(Router, AppState), String> {
     let (products, feedback_router, site, home_html) = build_parts()?;
     let store = Store::from_env()?;
-    let state = AppState::new(store, feedback_router, home_html);
+    let uploads = Uploads::from_env()?;
+    let (sandbox_host, sandbox) =
+        store.sandbox_router_from_env(&uploads, CHANNEL_BLOB_PREFIX)?;
+    let state = AppState::new(
+        store,
+        uploads,
+        sandbox_host,
+        sandbox,
+        feedback_router,
+        home_html,
+    );
     let router = build_router(state.clone(), products, site);
     Ok((router, state))
 }

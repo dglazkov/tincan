@@ -20,15 +20,17 @@ use tower_service::Service;
 use crate::errors::{
     apply_security_headers, header_host, html_error, markdown_error, request_origin, wants_html,
 };
+use crate::files::{attachment_response, format_byte_size};
 use crate::guides::{
     channel_markdown, channel_placeholder_html, link_header_value, root_markdown, HereEntry,
 };
 use crate::store::{
     is_valid_agent_slug, is_valid_channel_id, is_valid_file_id, rfc3339_from_system_time,
-    AppendOutcome, ChannelRecord, MessageRecord, NewMessage, Store, StoreError,
+    AppendOutcome, ChannelRecord, FileRecord, MessageRecord, NewMessage, Store, StoreError,
     DEFAULT_SWEEP_LIMIT, MAX_ATTACHMENTS_PER_MESSAGE, MAX_MESSAGES_PER_CHANNEL, MAX_MESSAGE_BYTES,
     MAX_SENDER_CHARS, MAX_TOPIC_CHARS,
 };
+use crate::uploads::{Uploads, BLOB_PRUNE_GRACE_SECS};
 
 const MAX_CREATE_BODY_BYTES: usize = 4096;
 const MAX_FEEDBACK_BODY_BYTES: usize = 16_384;
@@ -46,9 +48,13 @@ pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 #[derive(Clone)]
 pub struct AppState {
     pub store: Store,
+    pub uploads: Uploads,
+    pub sandbox_host: String,
+    pub sandbox: Router,
     pub hub: Arc<ChannelHub>,
     pub create_limiter: Arc<ClientLimiter>,
     pub post_limiter: Arc<ClientLimiter>,
+    pub upload_limiter: Arc<ClientLimiter>,
     pub clock: Clock,
     last_sweep: Arc<Mutex<Option<Instant>>>,
     sweep_interval: Duration,
@@ -57,12 +63,23 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(store: Store, feedback_router: Router, home_html: Bytes) -> Self {
+    pub fn new(
+        store: Store,
+        uploads: Uploads,
+        sandbox_host: String,
+        sandbox: Router,
+        feedback_router: Router,
+        home_html: Bytes,
+    ) -> Self {
         Self {
             store,
+            uploads,
+            sandbox_host,
+            sandbox,
             hub: Arc::new(ChannelHub::new()),
             create_limiter: Arc::new(ClientLimiter::new(30, 20)),
             post_limiter: Arc::new(ClientLimiter::new(120, 60)),
+            upload_limiter: Arc::new(ClientLimiter::new(60, 20)),
             clock: Arc::new(SystemTime::now),
             last_sweep: Arc::new(Mutex::new(None)),
             sweep_interval: DEFAULT_SWEEP_INTERVAL,
@@ -87,30 +104,59 @@ impl AppState {
         (self.clock)()
     }
 
-    /// Runs one bounded sweep of expired Firestore records plus idle in-memory hub/limiter entries.
+    /// Runs one bounded sweep of expired Firestore records, prunes unreferenced Storage blobs
+    /// older than the 1-hour grace window (keeping blobs referenced by live `files/*` and live
+    /// `sandbox_passes/*`), and evicts idle in-memory hub/limiter entries.
     pub async fn sweep_once(&self) {
         let now = self.now();
         let inst = Instant::now();
         self.hub.evict_idle(inst, DEFAULT_LIVE_IDLE_TTL);
         self.create_limiter.evict_idle(inst);
         self.post_limiter.evict_idle(inst);
-        match self.store.sweep_expired(now, DEFAULT_SWEEP_LIMIT).await {
-            Ok(report) => {
-                if report.channels_deleted > 0
-                    || report.messages_deleted > 0
-                    || report.passes_deleted > 0
-                {
-                    eprintln!(
-                        "{{\"severity\":\"INFO\",\"message\":\"swept {} expired channels ({} messages) and {} sandbox passes\"}}",
-                        report.channels_deleted, report.messages_deleted, report.passes_deleted
-                    );
-                }
+        self.upload_limiter.evict_idle(inst);
+        let report = match self.store.sweep_expired(now, DEFAULT_SWEEP_LIMIT).await {
+            Ok(report) => report,
+            Err(err) => {
+                telemetry::error(&err);
+                return;
             }
-            Err(err) => telemetry::error(&err),
+        };
+        let live_hashes = match self.store.list_live_blob_hashes(now).await {
+            Ok(hashes) => hashes,
+            Err(err) => {
+                telemetry::error(&err);
+                return;
+            }
+        };
+        let blobs_deleted = match self
+            .uploads
+            .prune_unreferenced_at(&live_hashes, BLOB_PRUNE_GRACE_SECS, now)
+            .await
+        {
+            Ok(prune) => prune.deleted.len(),
+            Err(err) => {
+                telemetry::error(&err);
+                0
+            }
+        };
+        if report.channels_deleted > 0
+            || report.messages_deleted > 0
+            || report.files_deleted > 0
+            || report.passes_deleted > 0
+            || blobs_deleted > 0
+        {
+            eprintln!(
+                "{{\"severity\":\"INFO\",\"message\":\"swept {} expired channels ({} messages, {} files), {} sandbox passes, and {} blobs\"}}",
+                report.channels_deleted,
+                report.messages_deleted,
+                report.files_deleted,
+                report.passes_deleted,
+                blobs_deleted
+            );
         }
     }
 
-    fn maybe_spawn_sweep(&self) {
+    pub(crate) fn maybe_spawn_sweep(&self) {
         let now = Instant::now();
         let should_run = {
             let mut last = self.last_sweep.lock().unwrap_or_else(|e| e.into_inner());
@@ -188,7 +234,7 @@ impl ClientLimiter {
     }
 }
 
-fn client_key(headers: &HeaderMap, socket: Option<SocketAddr>) -> String {
+pub(crate) fn client_key(headers: &HeaderMap, socket: Option<SocketAddr>) -> String {
     let mut hops = Vec::new();
     for val in headers.get_all("x-forwarded-for") {
         for part in val.as_bytes().split(|&b| b == b',') {
@@ -381,7 +427,7 @@ impl ChannelHub {
     }
 }
 
-fn json_response<T: Serialize>(
+pub(crate) fn json_response<T: Serialize>(
     status: StatusCode,
     value: &T,
     extra_headers: &[(&str, String)],
@@ -404,7 +450,7 @@ fn json_response<T: Serialize>(
     resp
 }
 
-fn store_error_response(err: StoreError, origin: &str) -> Response<Body> {
+pub(crate) fn store_error_response(err: StoreError, origin: &str) -> Response<Body> {
     // Handler-level validation runs before calling `Store`, so any error returned here is an
     // upstream store/auth failure that must be logged rather than echoed to callers as a 400.
     telemetry::error(&err);
@@ -427,13 +473,13 @@ struct CreateChannelResponse {
 }
 
 #[derive(Serialize)]
-struct AttachmentResponse {
-    id: String,
-    filename: String,
-    content_type: String,
-    size: u64,
-    download_url: String,
-    preview_url: Option<String>,
+pub(crate) struct AttachmentResponse {
+    pub id: String,
+    pub filename: String,
+    pub content_type: String,
+    pub size: u64,
+    pub download_url: String,
+    pub preview_url: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -465,21 +511,33 @@ struct GetMessagesResponse {
     messages: Vec<MessageResponse>,
 }
 
-fn attachments_for(origin: &str, channel_id: &str, ids: &[String]) -> Vec<AttachmentResponse> {
-    // `#9` replaces these ID stubs with full Firestore metadata lookups.
+fn attachments_for(
+    origin: &str,
+    channel_id: &str,
+    ids: &[String],
+    files_map: &HashMap<String, FileRecord>,
+) -> Vec<AttachmentResponse> {
     ids.iter()
-        .map(|id| AttachmentResponse {
-            id: id.clone(),
-            filename: id.clone(),
-            content_type: "application/octet-stream".to_string(),
-            size: 0,
-            download_url: format!("{origin}/c/{channel_id}/files/{id}"),
-            preview_url: None,
+        .map(|id| match files_map.get(id) {
+            Some(file) => attachment_response(origin, channel_id, file),
+            None => AttachmentResponse {
+                id: id.clone(),
+                filename: id.clone(),
+                content_type: "application/octet-stream".to_string(),
+                size: 0,
+                download_url: format!("{origin}/c/{channel_id}/files/{id}"),
+                preview_url: None,
+            },
         })
         .collect()
 }
 
-fn format_messages_text(origin: &str, channel_id: &str, messages: &[MessageRecord]) -> String {
+fn format_messages_text(
+    origin: &str,
+    channel_id: &str,
+    messages: &[MessageRecord],
+    files_map: &HashMap<String, FileRecord>,
+) -> String {
     let mut out = String::new();
     for msg in messages {
         let ts = rfc3339_from_system_time(msg.created_at);
@@ -491,17 +549,26 @@ fn format_messages_text(origin: &str, channel_id: &str, messages: &[MessageRecor
         if !msg.body.is_empty() && !msg.body.ends_with('\n') {
             out.push('\n');
         }
-        for att in &msg.attachment_ids {
-            out.push_str(&format!(
-                "Attachment: {att} -> {origin}/c/{channel_id}/files/{att}\n"
-            ));
+        for att_id in &msg.attachment_ids {
+            match files_map.get(att_id) {
+                Some(file) => out.push_str(&format!(
+                    "Attachment: {} ({}, {}) -> {origin}/c/{channel_id}/files/{}\n",
+                    file.filename,
+                    format_byte_size(file.size),
+                    file.content_type,
+                    file.id
+                )),
+                None => out.push_str(&format!(
+                    "Attachment: {att_id} -> {origin}/c/{channel_id}/files/{att_id}\n"
+                )),
+            }
         }
         out.push_str("---\n");
     }
     out
 }
 
-fn parse_query_pairs(query: Option<&str>) -> Vec<(String, String)> {
+pub(crate) fn parse_query_pairs(query: Option<&str>) -> Vec<(String, String)> {
     match query {
         Some(q) if !q.is_empty() => form_urlencoded::parse(q.as_bytes())
             .into_owned()
@@ -537,7 +604,7 @@ fn parse_attach_ids(pairs: &[(String, String)]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn header_text(headers: &HeaderMap, name: &str) -> Result<Option<String>, String> {
+pub(crate) fn header_text(headers: &HeaderMap, name: &str) -> Result<Option<String>, String> {
     let Some(val) = headers.get(name) else {
         return Ok(None);
     };
@@ -552,7 +619,7 @@ fn header_text(headers: &HeaderMap, name: &str) -> Result<Option<String>, String
     }
 }
 
-fn socket_addr_from(req: &Request) -> Option<SocketAddr> {
+pub(crate) fn socket_addr_from(req: &Request) -> Option<SocketAddr> {
     req.extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(addr)| *addr)
@@ -722,7 +789,7 @@ pub async fn create_channel_handler(State(state): State<AppState>, req: Request)
     json_response(StatusCode::CREATED, &payload, &[("location", url)])
 }
 
-async fn load_live_channel(
+pub(crate) async fn load_live_channel(
     state: &AppState,
     channel_id: &str,
     origin: &str,
@@ -976,6 +1043,28 @@ pub async fn post_message_handler(
         );
     }
 
+    let files_map = if attachment_ids.is_empty() {
+        HashMap::new()
+    } else {
+        if let Err(resp) = load_live_channel(&state, &id, &origin, false).await {
+            return resp;
+        }
+        let map = match state.store.get_files_map(&id, &attachment_ids).await {
+            Ok(m) => m,
+            Err(err) => return store_error_response(err, &origin),
+        };
+        if let Some(missing) = attachment_ids.iter().find(|fid| !map.contains_key(*fid)) {
+            return markdown_error(
+                StatusCode::NOT_FOUND,
+                &format!("Attachment `{missing}` was not found in this channel."),
+                Some("Upload the file first with `POST /c/{id}/files?filename=NAME&format=id`."),
+                &origin,
+                None,
+            );
+        }
+        map
+    };
+
     let now = state.now();
     let outcome = match state
         .store
@@ -1026,7 +1115,7 @@ pub async fn post_message_handler(
                 sender: message.sender,
                 agent: message.agent,
                 created_at: rfc3339_from_system_time(message.created_at),
-                attachments: attachments_for(&origin, &id, &message.attachment_ids),
+                attachments: attachments_for(&origin, &id, &message.attachment_ids, &files_map),
             };
             json_response(StatusCode::CREATED, &payload, &[("x-cursor", cursor_str)])
         }
@@ -1229,11 +1318,24 @@ pub async fn get_messages_handler(
         }
     }
 
+    let all_att_ids: Vec<String> = visible
+        .iter()
+        .flat_map(|m| m.attachment_ids.iter().cloned())
+        .collect();
+    let files_map = if all_att_ids.is_empty() {
+        HashMap::new()
+    } else {
+        match state.store.get_files_map(&channel.id, &all_att_ids).await {
+            Ok(m) => m,
+            Err(err) => return store_error_response(err, &origin),
+        }
+    };
+
     let here = state.hub.here_now(&channel.id);
     let cursor_str = cursor.to_string();
 
     if params.text_format {
-        let text = format_messages_text(&origin, &channel.id, &visible);
+        let text = format_messages_text(&origin, &channel.id, &visible, &files_map);
         let mut resp = Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -1257,7 +1359,7 @@ pub async fn get_messages_handler(
                 agent: m.agent,
                 body: m.body,
                 created_at: rfc3339_from_system_time(m.created_at),
-                attachments: attachments_for(&origin, &channel.id, &m.attachment_ids),
+                attachments: attachments_for(&origin, &channel.id, &m.attachment_ids, &files_map),
             })
             .collect(),
     };
@@ -1382,7 +1484,7 @@ pub async fn feedback_handler(State(state): State<AppState>, req: Request) -> Re
     resp
 }
 
-async fn call_router(mut router: Router, req: Request) -> Response<Body> {
+pub(crate) async fn call_router(mut router: Router, req: Request) -> Response<Body> {
     std::future::poll_fn(|cx| Service::<Request>::poll_ready(&mut router, cx))
         .await
         .expect("in-memory router is always ready");

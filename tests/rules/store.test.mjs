@@ -1,4 +1,4 @@
-// arch: none — starter Firestore and Cloud Storage Security Rules test suite against `firestore-emulator`.
+// arch: none — Tin Can Firestore and Cloud Storage Security Rules test suite against `firestore-emulator`.
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -17,13 +17,34 @@ const storageRulesPath = join(rootDir, "storage.rules");
 
 const sha256Hex = (data) => createHash("sha256").update(data).digest("hex");
 
+function validChannel(overrides = {}) {
+  return {
+    topic: "Reverie: infinite world engine",
+    nextCursor: 0,
+    messageCount: 0,
+    fileCount: 0,
+    expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+    ...overrides,
+  };
+}
+
+function validMessage(overrides = {}) {
+  return {
+    cursor: 1,
+    body: "Taking infinite terrain chunk streaming on branch `world-chunks`.",
+    sender: "Terrain builder",
+    agent: "codex",
+    ...overrides,
+  };
+}
+
 describe("store rules", () => {
   let env;
 
   beforeEach(async () => {
     if (!env) {
       env = await createRulesTestEnv({
-        projectId: "scaffold-store-rules",
+        projectId: "tincan-store-rules",
         firestoreRulesPath,
         storageRulesPath,
       });
@@ -36,145 +57,190 @@ describe("store rules", () => {
     await env?.close();
   });
 
-  it("denies unauthenticated reads and writes across Firestore and Storage", async () => {
+  it("denies unauthenticated and Google-signed-in reads and writes across Firestore", async () => {
     const anon = env.unauthenticated();
-    const digest = sha256Hex("hello");
+    const alice = env.google("alice", { email: "alice@example.com", emailVerified: true });
+    const chanId = "c".repeat(22);
+    const passId = "p".repeat(22);
 
-    await assertFails(anon.getDoc("uploads/alice"));
-    await assertFails(anon.setDoc("uploads/alice", { allowUpload: true }));
-    await assertFails(anon.getDoc("sandbox_passes/pass-1"));
-    await assertFails(anon.setDoc("notes/public", { text: "denied" }));
-    await assertFails(anon.upload(`blobs/alice/${digest}`, "hello", { contentType: "text/plain" }));
-    await assertFails(anon.download(`blobs/alice/${digest}`));
+    await env.owner().setDoc(`channels/${chanId}`, validChannel());
+    await env.owner().setDoc(`channels/${chanId}/messages/1`, validMessage());
+    await env.owner().setDoc(`sandbox_passes/${passId}`, {
+      sha256: sha256Hex("<html><body>Reverie mock</body></html>"),
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+    });
+
+    for (const actor of [anon, alice]) {
+      await assertFails(actor.getDoc("uploads/alice"));
+      await assertFails(actor.setDoc("uploads/alice", { allowUpload: true }));
+      await assertFails(actor.getDoc(`channels/${chanId}`));
+      await assertFails(actor.setDoc(`channels/${chanId}`, validChannel()));
+      await assertFails(actor.deleteDoc(`channels/${chanId}`));
+      await assertFails(actor.getDoc(`channels/${chanId}/messages/1`));
+      await assertFails(actor.setDoc(`channels/${chanId}/messages/2`, validMessage({ cursor: 2 })));
+      await assertFails(actor.deleteDoc(`channels/${chanId}/messages/1`));
+      await assertFails(actor.getDoc(`sandbox_passes/${passId}`));
+      await assertFails(actor.setDoc(`sandbox_passes/${passId}`, {
+        sha256: sha256Hex("x"),
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+      }));
+      await assertFails(actor.deleteDoc(`sandbox_passes/${passId}`));
+      await assertFails(actor.setDoc("notes/public", { text: "denied" }));
+    }
   });
 
-  it("lets a verified user read only their own upload grant and blocks client writes", async () => {
-    const alice = env.google("alice", { email: "alice@example.com", emailVerified: true });
-    const bob = env.google("bob", { email: "bob@example.com", emailVerified: true });
-
-    await env.owner().setDoc("uploads/alice", { allowUpload: true });
-
-    const grant = await assertSucceeds(alice.getDoc("uploads/alice"));
-    assert.equal(grant?.allowUpload, true);
-    await assertFails(bob.getDoc("uploads/alice"));
-    await assertFails(alice.setDoc("uploads/alice", { allowUpload: false }));
-  });
-
-  it("requires a Firestore upload grant for write-once SHA-256 Storage uploads under the user's own uid", async () => {
-    const alice = env.google("alice", { email: "alice@example.com", emailVerified: true });
-    const payload = "crux content-addressed payload";
-    const digest = sha256Hex(payload);
-
-    await assertFails(alice.upload(`blobs/alice/${digest}`, payload, { contentType: "text/plain" }));
-
-    await env.owner().setDoc("uploads/alice", { allowUpload: true });
-    await assertFails(alice.upload("blobs/alice/not-a-sha256", payload, { contentType: "text/plain" }));
-    // No upload lies outside a uid: not the old `blobs/{sha256}`, nor a deeper path.
-    await assertFails(alice.upload(`blobs/${digest}`, payload, { contentType: "text/plain" }));
-    await assertFails(alice.upload(`blobs/alice/x/${digest}`, payload, { contentType: "text/plain" }));
-
-    await assertSucceeds(alice.upload(`blobs/alice/${digest}`, payload, { contentType: "text/plain" }));
-    await assertFails(alice.upload(`blobs/alice/${digest}`, "overwrite", { contentType: "text/plain" }));
-    await assertFails(alice.download(`blobs/alice/${digest}`));
-    await assertFails(alice.deleteStorage(`blobs/alice/${digest}`));
-  });
-
-  it("keeps each upload its uploader's: another granted user neither writes under it nor blocks it (crux#665)", async () => {
-    const alice = env.google("alice", { email: "alice@example.com", emailVerified: true });
-    const mallory = env.google("mallory", { email: "mallory@example.com", emailVerified: true });
-    await env.owner().setDoc("uploads/alice", { allowUpload: true });
-    await env.owner().setDoc("uploads/mallory", { allowUpload: true });
-    const targetPayload = "authentic target bytes!";
-    const targetDigest = sha256Hex(targetPayload);
-    const poisonedPayload = "poisoned! target bytes!";
-    assert.equal(poisonedPayload.length, targetPayload.length);
-
-    // Mallory may write mismatched bytes at the hash, but only under Mallory's own uid.
-    await assertFails(
-      mallory.upload(`blobs/alice/${targetDigest}`, poisonedPayload, { contentType: "text/plain" }),
-    );
-    await assertSucceeds(
-      mallory.upload(`blobs/mallory/${targetDigest}`, poisonedPayload, {
-        contentType: "text/plain",
-        metadata: { sha256: targetDigest },
-      }),
-    );
-
-    // Alice's upload of the real bytes goes through all the same, and stays unreadable to clients.
-    await assertSucceeds(
-      alice.upload(`blobs/alice/${targetDigest}`, targetPayload, { contentType: "text/plain" }),
-    );
-    await assertFails(alice.download(`blobs/alice/${targetDigest}`));
-    await assertFails(mallory.download(`blobs/alice/${targetDigest}`));
-    await assertFails(mallory.deleteStorage(`blobs/alice/${targetDigest}`));
-  });
-
-  it("closes an upload's permanent link when the server removes its download tokens", async () => {
-    const alice = env.google("alice", { email: "alice@example.com", emailVerified: true });
+  it("enforces strictly default-deny Cloud Storage rules for every caller", async () => {
     const anon = env.unauthenticated();
-    const path = `blobs/alice/${sha256Hex("private upload")}`;
-    const otherPath = `blobs/alice/${sha256Hex("another upload")}`;
+    const alice = env.google("alice", { email: "alice@example.com", emailVerified: true });
+    const server = env.custom("server", {});
+    const digest = sha256Hex("reverie mesh");
+
     await env.owner().setDoc("uploads/alice", { allowUpload: true });
-
-    // Firebase answers each upload with a token whose link skips the rules and never expires.
-    const uploaded = await assertSucceeds(
-      alice.upload(path, "private upload", { contentType: "text/plain" }),
+    await assertSucceeds(
+      env.owner().upload(`blobs/channels/${digest}`, "reverie mesh", { contentType: "application/octet-stream" }),
     );
-    const other = await assertSucceeds(
-      alice.upload(otherPath, "another upload", { contentType: "text/plain" }),
-    );
-    const token = uploaded.downloadTokens;
-    assert.ok(token && other.downloadTokens);
-    await assertFails(anon.download(path), { status: 403 });
-    await assertSucceeds(anon.download(path, { token }));
 
-    // As `record_upload` in `src/uploads/mod.rs` does, with the server's own account, before it records the upload.
-    await assertFails(alice.removeDownloadTokens(path), { status: 403 });
-    await assertSucceeds(env.owner().removeDownloadTokens(path));
-
-    await assertFails(anon.download(path, { token }), { status: 403 });
-    await assertFails(alice.download(path, { token }), { status: 403 });
-    await assertSucceeds(anon.download(otherPath, { token: other.downloadTokens }));
+    for (const actor of [anon, alice, server]) {
+      await assertFails(actor.upload(`blobs/alice/${digest}`, "reverie mesh", { contentType: "text/plain" }));
+      await assertFails(actor.upload(`blobs/channels/${digest}`, "reverie mesh", { contentType: "application/octet-stream" }));
+      await assertFails(actor.download(`blobs/channels/${digest}`));
+      await assertFails(actor.deleteStorage(`blobs/channels/${digest}`));
+    }
   });
 
-  it("enforces server-only sandbox_passes with bounded 12-hour TTL", async () => {
+  it("enforces server-only channels with ID shape, 168h TTL, limits, and expired-only delete", async () => {
+    const server = env.custom("server", {});
+    const nonServerCustom = env.custom("worker", {});
+    const validId = "Ab09-_".repeat(4).slice(0, 22);
+    const maxId = "Z".repeat(128);
+    const path = `channels/${validId}`;
+
+    // Non-server custom UID is rejected.
+    await assertFails(nonServerCustom.setDoc(path, validChannel()));
+
+    // Bad channel IDs rejected.
+    for (const badId of ["a", validId.slice(0, 21), "Z".repeat(129), `${validId.slice(0, 21)}.`, `${validId.slice(0, 21)}~`, `${validId} `]) {
+      await assertFails(server.setDoc(`channels/${badId}`, validChannel()));
+    }
+
+    // Invalid TTLs and field limits rejected.
+    await assertFails(server.setDoc(path, validChannel({ expiresAt: new Date(Date.now() - 1000) })));
+    await assertFails(server.setDoc(path, validChannel({ expiresAt: new Date(Date.now() + 169 * 60 * 60 * 1000) })));
+    await assertFails(server.setDoc(path, validChannel({ expiresAt: new Date(Date.now() + 60_000).toISOString() })));
+    await assertFails(server.setDoc(path, validChannel({ topic: "t".repeat(201) })));
+    await assertFails(server.setDoc(path, validChannel({ topic: 42 })));
+    await assertFails(server.setDoc(path, validChannel({ nextCursor: -1 })));
+    await assertFails(server.setDoc(path, validChannel({ messageCount: -1 })));
+    await assertFails(server.setDoc(path, validChannel({ messageCount: 2001 })));
+    await assertFails(server.setDoc(path, validChannel({ fileCount: -1 })));
+    await assertFails(server.setDoc(path, validChannel({ fileCount: 101 })));
+
+    // Valid create/update at boundary limits succeed.
+    await assertSucceeds(server.setDoc(path, validChannel({
+      topic: "r".repeat(200),
+      nextCursor: 2000,
+      messageCount: 2000,
+      fileCount: 100,
+      expiresAt: new Date(Date.now() + 167 * 60 * 60 * 1000),
+    })));
+    await assertSucceeds(server.setDoc(`channels/${maxId}`, validChannel()));
+    await assertSucceeds(server.updateDoc(path, { nextCursor: 2001 }));
+    assert.equal((await assertSucceeds(server.getDoc(path)))?.nextCursor, 2001);
+
+    // Live channel delete is denied.
+    await assertFails(server.deleteDoc(path));
+
+    // Expired channel (seeded past expiry via owner) may be deleted by server().
+    const expiredPath = `channels/${"e".repeat(22)}`;
+    await env.owner().setDoc(expiredPath, validChannel({ expiresAt: new Date(Date.now() - 60_000) }));
+    await assertSucceeds(server.deleteDoc(expiredPath));
+    assert.equal(await assertSucceeds(server.getDoc(expiredPath)), undefined);
+  });
+
+  it("enforces server-only messages with byte cap, sender/agent limits, and expired-or-orphan delete", async () => {
+    const server = env.custom("server", {});
+    const chanId = "m".repeat(22);
+    const chanPath = `channels/${chanId}`;
+    const msgPath = `${chanPath}/messages/1`;
+
+    await assertSucceeds(server.setDoc(chanPath, validChannel()));
+
+    // Invalid bodies, senders, agent slugs, and seq IDs are rejected.
+    await assertFails(server.setDoc(msgPath, validMessage({ body: "x".repeat(65537) })));
+    // 21,846 3-byte UTF-8 chars = 21,846 chars, 65,538 bytes (> 65,536 bytes).
+    await assertFails(server.setDoc(msgPath, validMessage({ body: "\u20ac".repeat(21846) })));
+    await assertFails(server.setDoc(msgPath, validMessage({ sender: "" })));
+    await assertFails(server.setDoc(msgPath, validMessage({ sender: "s".repeat(81) })));
+    for (const badAgent of ["", "Codex", "-codex", "_codex", "bad/slug", "bad slug", "a".repeat(33), null, 123]) {
+      await assertFails(server.setDoc(msgPath, validMessage({ agent: badAgent })));
+    }
+    await assertFails(server.setDoc(`${chanPath}/messages/0`, validMessage({ cursor: 0 })));
+    await assertFails(server.setDoc(`${chanPath}/messages/notanumber`, validMessage()));
+    await assertFails(server.setDoc(`channels/short/messages/1`, validMessage()));
+
+    // Valid message with omitted agent succeeds.
+    const noAgent = validMessage({ body: "x".repeat(65536), sender: "s".repeat(80) });
+    delete noAgent.agent;
+    await assertSucceeds(server.setDoc(msgPath, noAgent));
+
+    // Valid agent slugs across diverse harnesses succeed.
+    for (const [idx, slug] of ["antigravity", "codex", "claude-code", "gemini-cli", "cursor", "person", "a".repeat(32)].entries()) {
+      const seq = idx + 2;
+      await assertSucceeds(server.setDoc(`${chanPath}/messages/${seq}`, validMessage({ cursor: seq, agent: slug })));
+    }
+
+    // Update allowed for server().
+    await assertSucceeds(server.updateDoc(msgPath, { body: "Updated Reverie chunk note." }));
+
+    // Delete denied while parent channel is live.
+    await assertFails(server.deleteDoc(msgPath));
+
+    // Delete allowed when parent channel is expired.
+    const expiredChanId = "x".repeat(22);
+    await env.owner().setDoc(`channels/${expiredChanId}`, validChannel({ expiresAt: new Date(Date.now() - 60_000) }));
+    await env.owner().setDoc(`channels/${expiredChanId}/messages/1`, validMessage());
+    await assertSucceeds(server.deleteDoc(`channels/${expiredChanId}/messages/1`));
+
+    // Delete allowed for orphan message whose parent channel does not exist.
+    const orphanChanId = "o".repeat(22);
+    await env.owner().setDoc(`channels/${orphanChanId}/messages/1`, validMessage());
+    await assertSucceeds(server.deleteDoc(`channels/${orphanChanId}/messages/1`));
+  });
+
+  it("enforces server-only sandbox_passes with bounded 12-hour TTL and expired-only delete", async () => {
     const alice = env.google("alice", { email: "alice@example.com", emailVerified: true });
     const server = env.custom("server", {});
     const pass = `sandbox_passes/${"p".repeat(22)}`;
-    const digest = sha256Hex("<html><body>hi</body></html>");
+    const digest = sha256Hex("<html><body>Reverie mock</body></html>");
     const validExpiry = new Date(Date.now() + 60 * 60 * 1000);
     const tooLongExpiry = new Date(Date.now() + 13 * 60 * 60 * 1000);
     const expired = new Date(Date.now() - 60 * 1000);
 
-    await assertFails(
-      alice.setDoc(pass, { sha256: digest, expiresAt: validExpiry }),
-    );
-    await assertFails(
-      server.setDoc(pass, { sha256: digest, expiresAt: tooLongExpiry }),
-    );
-    await assertFails(
-      server.setDoc(pass, { sha256: digest, expiresAt: expired }),
-    );
-    await assertFails(
-      server.setDoc(pass, { sha256: digest, expiresAt: validExpiry.toISOString() }),
-    );
-    await assertFails(
-      server.setDoc(pass, { sha256: "short", expiresAt: validExpiry }),
-    );
+    await assertFails(alice.setDoc(pass, { sha256: digest, expiresAt: validExpiry }));
+    await assertFails(server.setDoc(pass, { sha256: digest, expiresAt: tooLongExpiry }));
+    await assertFails(server.setDoc(pass, { sha256: digest, expiresAt: expired }));
+    await assertFails(server.setDoc(pass, { sha256: digest, expiresAt: validExpiry.toISOString() }));
+    await assertFails(server.setDoc(pass, { sha256: "short", expiresAt: validExpiry }));
 
-    await assertSucceeds(
-      server.setDoc(pass, { sha256: digest, expiresAt: validExpiry }),
-    );
+    await assertSucceeds(server.setDoc(pass, { sha256: digest, expiresAt: validExpiry }));
     const passDoc = await assertSucceeds(server.getDoc(pass));
     assert.equal(passDoc?.sha256, digest);
     await assertFails(alice.getDoc(pass));
+
+    // Live sandbox pass delete is denied.
     await assertFails(server.deleteDoc(pass));
+
+    // Expired sandbox pass may be deleted by server().
+    const expiredPass = `sandbox_passes/${"q".repeat(22)}`;
+    await env.owner().setDoc(expiredPass, { sha256: digest, expiresAt: expired });
+    await assertSucceeds(server.deleteDoc(expiredPass));
+    assert.equal(await assertSucceeds(server.getDoc(expiredPass)), undefined);
   });
 
   it("takes a sandbox pass only under a name of 22 or more letters, digits, dashes and underscores", async () => {
     const server = env.custom("server", {});
     const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
-    const pass = { sha256: sha256Hex("<html><body>hi</body></html>"), expiresAt };
+    const pass = { sha256: sha256Hex("<html><body>Reverie mock</body></html>"), expiresAt };
     const name = "Az09-_".repeat(4).slice(0, 22);
 
     for (const refused of [

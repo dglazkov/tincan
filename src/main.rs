@@ -1,16 +1,21 @@
-//! The project's server: its pages, served from memory by crux's part `server`, with nerd's feedback widget
-//! (`widget`) in its table; its products, as `products.json` lists them (`product`); what people do on its pages,
-//! counted as `usage.json` lists it (`usage`); what's new in it for the people who use it, as `releases/` tells it
-//! (`releases`); each load of its pages measured (`load`); the paths its pages send their telemetry to, and each line
-//! of it told apart by product (`telemetry`); and its single-home store accessors (`store`). It listens on the port in
-//! `PORT`.
+//! Tin Can's server: its self-describing Markdown guides, single-home Firestore channel store,
+//! messaging API with bounded cursor waits and live `Here now` presence, guarded feedback pipe,
+//! Markdown error recovery, and crux's product kit (`widget`, `usage`, `releases`, `load`,
+//! `product`, `telemetry`). It listens on the port in `PORT`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use server::{Bytes, File, Router, Site, Table};
+use axum::routing::{get, post};
+use server::{Bytes, Router, Site, Table};
 
+mod channel;
+mod errors;
+mod guides;
 mod store;
-mod uploads;
+
+use crate::channel::AppState;
+use crate::store::Store;
 
 const HTML: &str = "text/html; charset=utf-8";
 
@@ -18,52 +23,14 @@ const HTML: &str = "text/html; charset=utf-8";
 /// it starts, saying what is wrong.
 const USAGE: &str = include_str!("../usage.json");
 
-/// The project's products, as the people who use them name them, each with its release log in `releases/ID.json`. There
-/// is one so far, the home page, its log on and empty: its What's new is hidden until the log has a release. Once the page
-/// has its real name, give the product that `name`; and, before its first release, its own `id` in place of `home`: in the
-/// list, in the log's file name, in the page's script below and in `app()`. A page that is a product of its own is added
-/// to the list as it is built, and each line the server prints then says which of them it is about.
-///
-/// `crux/product/GUIDE.md` says how to write the list, and how each piece attaches to it. `crux/releases/GUIDE.md` says how
-/// to write a log, and, once the project is live, "Write it daily", the trigger by which a robot writes a release of what
-/// went live since the last. A list or a log that is wrong stops the server as it starts, saying what is wrong.
+/// The project's products, as the people who use them name them, each with its release log in `releases/ID.json`.
 const PRODUCTS: &str = include_str!("../products.json");
 
-/// The repository's name, which no release log may have in it: put this project's here.
+/// The repository's name, which no release log may have in it.
 const REPOSITORY: &str = "app";
 
-/// The home page. The widget is loaded first in its `<head>`, so that it hears the console from the start, and
-/// opened from the page's own Feedback; the script after it counts what `usage.json` lists; What's new is shown by the part
-/// `releases` once the page has loaded, where its log has a release; each load of it is measured by the script `load::tag`
-/// puts at the end of its `<head>`, its view `home` (`home()`).
-const HOME: &str = r##"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<script src="/nerd-feedback.js"></script>
-<script src="/nerd-usage.js"></script>
-<title>Hello</title>
-</head>
-<body>
-<h1>Hello</h1>
-<p>A new product, served by crux.</p>
-<footer>
-<a href="" id="feedback">Feedback</a>
-<button id="whats-new" hidden>What's new</button>
-</footer>
-<script>
-document.getElementById("feedback").addEventListener("click", (e) => {
-  e.preventDefault();
-  nerdFeedback.open();
-});
-nerdFeedback.shortcut("Alt+Shift+F");
-addEventListener("load", () => import("/nerd-releases.js").then(() =>
-  nerdReleases.button("home", document.querySelector("#whats-new")), () => {}));
-</script>
-</body>
-</html>
-"##;
+/// Interval between background sweeps of expired channels, sandbox passes, and idle waiters.
+const BACKGROUND_SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 const NOT_FOUND: &str = r#"<!doctype html>
 <html lang="en">
@@ -79,38 +46,88 @@ const NOT_FOUND: &str = r#"<!doctype html>
 </html>
 "#;
 
-/// The home page, its load measured.
-fn home() -> String {
-    HOME.replacen("</head>", &format!("{}</head>", load::tag("home")), 1)
+/// Builds the full Tin Can router around `state`, `products`, and static `site` assets.
+pub(crate) fn build_router(
+    state: AppState,
+    products: Arc<product::Products>,
+    site: Arc<Site>,
+) -> Router {
+    let feedback_router = state.feedback_router.clone();
+    let api_router = Router::new()
+        .route("/", get(channel::root_handler))
+        .route("/llms.txt", get(channel::llms_txt_handler))
+        .route("/channels", post(channel::create_channel_handler))
+        .route("/feedback", post(channel::feedback_handler))
+        .route("/c/{id}", get(channel::get_channel_handler))
+        .route("/c/{id}/guide.md", get(channel::get_channel_guide_handler))
+        .route(
+            "/c/{id}/messages",
+            get(channel::get_messages_handler).post(channel::post_message_handler),
+        )
+        .with_state(state);
+
+    let products_outer = products.clone();
+    let inner = server::router(site)
+        .merge(api_router)
+        .merge(feedback_router)
+        .layer(telemetry::product(move |page| products_outer.of(page)));
+
+    // Keep `server::guarded` inside `errors::map_errors` so panics still report via
+    // `telemetry::panics()` and return an empty 500 that `map_errors` turns into a recovery guide.
+    server::guarded(inner).layer(axum::middleware::from_fn(errors::map_errors))
 }
 
-/// The server, with every file that it serves; or all that is wrong with the list of products, what is counted or a
-/// release log.
-fn app() -> Result<Router, String> {
-    let products = product::read(PRODUCTS)?;
-    let usage = usage::of(USAGE, &products.ids(), |page| products.of(page))?;
+/// Loads static kit assets and constructs the guarded telemetry router and `Site`.
+pub(crate) fn build_parts() -> Result<(Arc<product::Products>, Router, Arc<Site>, Bytes), String> {
+    let products = Arc::new(product::read(PRODUCTS)?);
+    let usage = usage::of(USAGE, &products.ids(), {
+        let p = products.clone();
+        move |page| p.of(page)
+    })?;
     let releases = releases::of(REPOSITORY, PRODUCTS, "releases")
         .public(&["home"])
         .serve()?;
-    let mut files = vec![
-        File::new("/", HTML, home().into()),
-        widget::file(),
-        usage.file(),
-    ];
+    let mut files = vec![widget::file(), usage.file()];
     files.extend(releases.files);
-    let not_found = File::new("", HTML, Bytes::from_static(NOT_FOUND.as_bytes()));
+    let not_found = server::File::new("", HTML, Bytes::from_static(NOT_FOUND.as_bytes()));
     let site = Arc::new(Site::new(Table::build(files, not_found)));
-    // The layer goes around every route there is, so keep it last.
-    Ok(server::router(site)
-        .merge(telemetry::routes())
-        .layer(telemetry::product(move |page| products.of(page))))
+    let home_html = Bytes::from(guides::home_html());
+    let feedback_router = telemetry::routes_with_check(errors::telemetry_allowed).layer(
+        telemetry::product({
+            let p = products.clone();
+            move |page| p.of(page)
+        }),
+    );
+    Ok((products, feedback_router, site, home_html))
+}
+
+fn spawn_sweeper(state: AppState) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(BACKGROUND_SWEEP_INTERVAL);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            state.sweep_once().await;
+        }
+    });
+}
+
+/// The server, with every route and asset that it serves; or all that is wrong with its config.
+fn app() -> Result<(Router, AppState), String> {
+    let (products, feedback_router, site, home_html) = build_parts()?;
+    let store = Store::from_env()?;
+    let state = AppState::new(store, feedback_router, home_html);
+    let router = build_router(state.clone(), products, site);
+    Ok((router, state))
 }
 
 #[tokio::main]
 async fn main() {
-    let _ = store::PASSES_COLLECTION;
     let ran = match app() {
-        Ok(app) => server::serve(app).await,
+        Ok((router, state)) => {
+            spawn_sweeper(state);
+            server::serve(router).await
+        }
         Err(wrong) => Err(wrong),
     };
     if let Err(err) = ran {
@@ -118,3 +135,6 @@ async fn main() {
         std::process::exit(1);
     }
 }
+
+#[cfg(test)]
+mod tests;

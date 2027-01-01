@@ -28,15 +28,21 @@ name = "app"
 version = "0.1.0"
 dependencies = [
  "auth",
+ "axum",
+ "bytes",
+ "form_urlencoded",
  "load",
+ "percent-encoding",
  "product",
  "releases",
+ "reqwest",
  "serde",
  "serde_json",
  "server",
  "store",
  "telemetry",
  "tokio",
+ "tower-service",
  "usage",
  "widget",
 ]

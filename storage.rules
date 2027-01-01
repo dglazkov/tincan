@@ -1,31 +1,9 @@
 rules_version = '2';
 
-// Starter default-deny Cloud Storage Security Rules.
-// Binary assets use upload-first content-hashed write-once paths (`blobs/{uid}/{sha256}`) with no Cloud Functions;
-// direct browser uploads require a matching Firestore upload grant (`firestore.get()`).
-// Each upload sits under its uploader's own uid (crux#665): no user records another's hash as theirs, and no user's
-// junk at a hash blocks another's upload of it. The same file from two users is kept twice.
+// Strictly default-deny Cloud Storage Security Rules.
+// Tin Can has no direct browser Storage access; channel blob operations are added by #9 via the server's IAM owner account.
 service firebase.storage {
   match /b/{bucket}/o {
-    function signedIn() {
-      return request.auth != null
-        && request.auth.token.firebase.sign_in_provider == 'google.com'
-        && request.auth.token.email_verified == true;
-    }
-
-    match /blobs/{uid}/{sha256} {
-      allow read: if false;
-      allow create: if signedIn()
-        && uid == request.auth.uid
-        && resource == null
-        && sha256.matches('^[0-9a-f]{64}$')
-        && request.resource.size > 0
-        && request.resource.size <= 16 * 1024 * 1024
-        && firestore.exists(/databases/(default)/documents/uploads/$(request.auth.uid))
-        && firestore.get(/databases/(default)/documents/uploads/$(request.auth.uid)).data.allowUpload == true;
-      allow update, delete: if false;
-    }
-
     match /{allPaths=**} {
       allow read, write: if false;
     }

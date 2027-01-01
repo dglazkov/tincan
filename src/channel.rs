@@ -1,0 +1,1410 @@
+//! Channel HTTP API, bounded cursor long-poll waits, live `Here now` presence,
+//! bounded sweeper, root/channel guide negotiation, and guarded `POST /feedback`.
+
+use std::collections::{BTreeSet, HashMap};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use axum::body::{to_bytes, Body};
+use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, Response, StatusCode};
+use axum::Router;
+use serde::Serialize;
+use serde_json::{json, Value};
+use server::Bytes;
+use tokio::sync::Notify;
+use tower_service::Service;
+
+use crate::errors::{
+    apply_security_headers, header_host, html_error, markdown_error, request_origin, wants_html,
+};
+use crate::guides::{
+    channel_markdown, channel_placeholder_html, link_header_value, root_markdown, HereEntry,
+};
+use crate::store::{
+    is_valid_agent_slug, is_valid_channel_id, is_valid_file_id, rfc3339_from_system_time,
+    AppendOutcome, ChannelRecord, MessageRecord, NewMessage, Store, StoreError,
+    DEFAULT_SWEEP_LIMIT, MAX_ATTACHMENTS_PER_MESSAGE, MAX_MESSAGES_PER_CHANNEL, MAX_MESSAGE_BYTES,
+    MAX_SENDER_CHARS, MAX_TOPIC_CHARS,
+};
+
+const MAX_CREATE_BODY_BYTES: usize = 4096;
+const MAX_FEEDBACK_BODY_BYTES: usize = 16_384;
+const MAX_FEEDBACK_UTF16_UNITS: usize = 4000;
+const DEFAULT_WAIT_SECS: u64 = 25;
+const MAX_WAIT_SECS: u64 = 120;
+const DEFAULT_SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const DEFAULT_LIVE_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
+const TRUSTED_HOPS: usize = 1;
+
+/// Clock function injected into [`AppState`] so tests can advance past 168-hour expiry cleanly.
+pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+
+/// Shared runtime state for Tin Can's HTTP routes.
+#[derive(Clone)]
+pub struct AppState {
+    pub store: Store,
+    pub hub: Arc<ChannelHub>,
+    pub create_limiter: Arc<ClientLimiter>,
+    pub post_limiter: Arc<ClientLimiter>,
+    pub clock: Clock,
+    last_sweep: Arc<Mutex<Option<Instant>>>,
+    sweep_interval: Duration,
+    pub feedback_router: Router,
+    pub home_html: Bytes,
+}
+
+impl AppState {
+    pub fn new(store: Store, feedback_router: Router, home_html: Bytes) -> Self {
+        Self {
+            store,
+            hub: Arc::new(ChannelHub::new()),
+            create_limiter: Arc::new(ClientLimiter::new(30, 20)),
+            post_limiter: Arc::new(ClientLimiter::new(120, 60)),
+            clock: Arc::new(SystemTime::now),
+            last_sweep: Arc::new(Mutex::new(None)),
+            sweep_interval: DEFAULT_SWEEP_INTERVAL,
+            feedback_router,
+            home_html,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_create_limiter(mut self, limiter: Arc<ClientLimiter>) -> Self {
+        self.create_limiter = limiter;
+        self
+    }
+
+    pub fn now(&self) -> SystemTime {
+        (self.clock)()
+    }
+
+    /// Runs one bounded sweep of expired Firestore records plus idle in-memory hub/limiter entries.
+    pub async fn sweep_once(&self) {
+        let now = self.now();
+        let inst = Instant::now();
+        self.hub.evict_idle(inst, DEFAULT_LIVE_IDLE_TTL);
+        self.create_limiter.evict_idle(inst);
+        self.post_limiter.evict_idle(inst);
+        match self.store.sweep_expired(now, DEFAULT_SWEEP_LIMIT).await {
+            Ok(report) => {
+                if report.channels_deleted > 0
+                    || report.messages_deleted > 0
+                    || report.passes_deleted > 0
+                {
+                    eprintln!(
+                        "{{\"severity\":\"INFO\",\"message\":\"swept {} expired channels ({} messages) and {} sandbox passes\"}}",
+                        report.channels_deleted, report.messages_deleted, report.passes_deleted
+                    );
+                }
+            }
+            Err(err) => telemetry::error(&err),
+        }
+    }
+
+    fn maybe_spawn_sweep(&self) {
+        let now = Instant::now();
+        let should_run = {
+            let mut last = self.last_sweep.lock().unwrap_or_else(|e| e.into_inner());
+            match *last {
+                Some(prev) if now.saturating_duration_since(prev) < self.sweep_interval => false,
+                _ => {
+                    *last = Some(now);
+                    true
+                }
+            }
+        };
+        if should_run {
+            let state = self.clone();
+            tokio::spawn(async move {
+                state.sweep_once().await;
+            });
+        }
+    }
+}
+
+/// Per-IP token-bucket rate limiter matching `crux/telemetry`'s `X-Forwarded-For` and IPv6 `/64`
+/// client keying.
+pub struct ClientLimiter {
+    rate_per_min: u32,
+    burst: u32,
+    buckets: Mutex<HashMap<String, Bucket>>,
+}
+
+struct Bucket {
+    tokens: f64,
+    at: Instant,
+}
+
+impl ClientLimiter {
+    pub fn new(rate_per_min: u32, burst: u32) -> Self {
+        Self {
+            rate_per_min: rate_per_min.max(1),
+            burst: burst.max(1),
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Consumes one token for `client`, or returns `Some(retry_after_secs)` when limited.
+    pub fn check(&self, client: &str) -> Option<u64> {
+        let now = Instant::now();
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let burst = f64::from(self.burst);
+        let rate = f64::from(self.rate_per_min);
+        let bucket = buckets.entry(client.to_string()).or_insert(Bucket {
+            tokens: burst,
+            at: now,
+        });
+        let elapsed = now.saturating_duration_since(bucket.at).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * rate / 60.0).min(burst);
+        bucket.at = now;
+        if bucket.tokens < 1.0 {
+            let deficit = 1.0 - bucket.tokens;
+            let wait_secs = (deficit * 60.0 / rate).ceil().max(1.0) as u64;
+            return Some(wait_secs.min(60));
+        }
+        bucket.tokens -= 1.0;
+        None
+    }
+
+    /// Evicts buckets that have refilled to full capacity so idle clients do not accumulate.
+    pub fn evict_idle(&self, now: Instant) {
+        let full_after = Duration::from_secs_f64(f64::from(self.burst) * 60.0 / f64::from(self.rate_per_min));
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        buckets.retain(|_, b| now.saturating_duration_since(b.at) < full_after);
+    }
+
+    #[cfg(test)]
+    pub fn bucket_count(&self) -> usize {
+        self.buckets.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+fn client_key(headers: &HeaderMap, socket: Option<SocketAddr>) -> String {
+    let mut hops = Vec::new();
+    for val in headers.get_all("x-forwarded-for") {
+        for part in val.as_bytes().split(|&b| b == b',') {
+            let parsed = match std::str::from_utf8(part) {
+                Ok(s) => {
+                    let s = s.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    s.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
+                }
+                Err(_) => {
+                    if part.iter().all(|b| b.is_ascii_whitespace()) {
+                        continue;
+                    }
+                    None
+                }
+            };
+            hops.push(parsed);
+        }
+    }
+    if let Some(start) = hops.len().checked_sub(TRUSTED_HOPS) {
+        let tail = &hops[start..];
+        if let Some(Some(ip)) = tail.first().filter(|_| tail.iter().all(Option::is_some)) {
+            return keyed_ip(*ip);
+        }
+    }
+    match socket {
+        Some(addr) => keyed_ip(addr.ip()),
+        None => "?".to_string(),
+    }
+}
+
+fn keyed_ip(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("{}/64", Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+    }
+}
+
+/// Ephemeral per-channel notification and active-waiter presence hub.
+///
+/// Tracks `Here now` strictly from open wait connections (never keeping a RAM copy of historical
+/// senders). Dropping a [`PresenceGuard`] removes that connection immediately.
+pub struct ChannelHub {
+    channels: Mutex<HashMap<String, Arc<ChannelLive>>>,
+    next_waiter_id: AtomicU64,
+}
+
+struct ChannelLive {
+    notify: Arc<Notify>,
+    waiters: Mutex<HashMap<u64, Waiter>>,
+    last_active: Mutex<Instant>,
+}
+
+#[derive(Clone)]
+struct Waiter {
+    name: String,
+    agent: Option<String>,
+}
+
+struct PresenceGuard {
+    live: Arc<ChannelLive>,
+    waiter_id: u64,
+}
+
+impl Drop for PresenceGuard {
+    fn drop(&mut self) {
+        self.live
+            .waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.waiter_id);
+        *self
+            .live
+            .last_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+}
+
+impl ChannelHub {
+    pub fn new() -> Self {
+        Self {
+            channels: Mutex::new(HashMap::new()),
+            next_waiter_id: AtomicU64::new(1),
+        }
+    }
+
+    fn live_for(&self, channel_id: &str) -> Arc<ChannelLive> {
+        let mut map = self.channels.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map
+            .entry(channel_id.to_string())
+            .or_insert_with(|| {
+                Arc::new(ChannelLive {
+                    notify: Arc::new(Notify::new()),
+                    waiters: Mutex::new(HashMap::new()),
+                    last_active: Mutex::new(Instant::now()),
+                })
+            })
+            .clone();
+        *entry.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        entry
+    }
+
+    /// Wakes every open waiter on `channel_id`.
+    pub fn notify(&self, channel_id: &str) {
+        let live = {
+            let map = self.channels.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(channel_id).cloned()
+        };
+        if let Some(live) = live {
+            *live.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            live.notify.notify_waiters();
+        }
+    }
+
+    fn register_waiter(
+        &self,
+        channel_id: &str,
+        name: &str,
+        agent: Option<&str>,
+    ) -> (Arc<Notify>, PresenceGuard) {
+        let live = self.live_for(channel_id);
+        let waiter_id = self.next_waiter_id.fetch_add(1, Ordering::Relaxed);
+        live.waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                waiter_id,
+                Waiter {
+                    name: name.to_string(),
+                    agent: agent.map(String::from),
+                },
+            );
+        let notify = live.notify.clone();
+        (notify, PresenceGuard { live, waiter_id })
+    }
+
+    fn notifier_for(&self, channel_id: &str) -> Arc<Notify> {
+        self.live_for(channel_id).notify.clone()
+    }
+
+    /// Snapshot of participants currently waiting on `channel_id`, deduplicated and sorted.
+    pub fn here_now(&self, channel_id: &str) -> Vec<HereEntry> {
+        let live = {
+            let map = self.channels.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(channel_id).cloned()
+        };
+        let Some(live) = live else {
+            return Vec::new();
+        };
+        let mut unique: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+        let waiters = live.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        for w in waiters.values() {
+            unique.insert((w.name.clone(), w.agent.clone()));
+        }
+        unique
+            .into_iter()
+            .map(|(name, agent)| HereEntry { name, agent })
+            .collect()
+    }
+
+    /// Evicts entries that have no active waiters and have been idle past `max_idle`.
+    pub fn evict_idle(&self, now: Instant, max_idle: Duration) {
+        let mut map = self.channels.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, live| {
+            let no_waiters = live
+                .waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+            if !no_waiters {
+                return true;
+            }
+            let last = *live.last_active.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::strong_count(live) > 1 || now.saturating_duration_since(last) < max_idle
+        });
+    }
+
+    #[cfg(test)]
+    pub fn channel_entry_count(&self) -> usize {
+        self.channels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+}
+
+fn json_response<T: Serialize>(
+    status: StatusCode,
+    value: &T,
+    extra_headers: &[(&str, String)],
+) -> Response<Body> {
+    let body = serde_json::to_vec(value).expect("response JSON");
+    let mut resp = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .body(Body::from(body))
+        .expect("json response");
+    apply_security_headers(resp.headers_mut());
+    for (name, val) in extra_headers {
+        if let (Ok(k), Ok(v)) = (
+            header::HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(val),
+        ) {
+            resp.headers_mut().insert(k, v);
+        }
+    }
+    resp
+}
+
+fn store_error_response(err: StoreError, origin: &str) -> Response<Body> {
+    match err {
+        StoreError::Said(400, msg) => {
+            markdown_error(StatusCode::BAD_REQUEST, "Bad request.", Some(&msg), origin, None)
+        }
+        StoreError::Said(404, _) => markdown_error(
+            StatusCode::NOT_FOUND,
+            "Channel not found.",
+            None,
+            origin,
+            None,
+        ),
+        StoreError::Said(413, msg) => markdown_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Message exceeds the 64 KB limit.",
+            Some(&msg),
+            origin,
+            None,
+        ),
+        other => {
+            telemetry::error(&other);
+            markdown_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Tin Can could not reach its channel store.",
+                None,
+                origin,
+                Some(3),
+            )
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CreateChannelResponse {
+    id: String,
+    url: String,
+    guide_url: String,
+    topic: String,
+    expires_at: String,
+}
+
+#[derive(Serialize)]
+struct AttachmentResponse {
+    id: String,
+    filename: String,
+    content_type: String,
+    size: u64,
+    download_url: String,
+    preview_url: Option<String>,
+}
+
+#[derive(Serialize)]
+struct PostMessageResponse {
+    cursor: i64,
+    id: String,
+    sender: String,
+    agent: Option<String>,
+    created_at: String,
+    attachments: Vec<AttachmentResponse>,
+}
+
+#[derive(Serialize)]
+struct MessageResponse {
+    cursor: i64,
+    sender: String,
+    agent: Option<String>,
+    body: String,
+    created_at: String,
+    attachments: Vec<AttachmentResponse>,
+}
+
+#[derive(Serialize)]
+struct GetMessagesResponse {
+    cursor: i64,
+    topic: String,
+    expires_at: String,
+    here: Vec<HereEntry>,
+    messages: Vec<MessageResponse>,
+}
+
+fn attachments_for(origin: &str, channel_id: &str, ids: &[String]) -> Vec<AttachmentResponse> {
+    // `#9` replaces these ID stubs with full Firestore metadata lookups.
+    ids.iter()
+        .map(|id| AttachmentResponse {
+            id: id.clone(),
+            filename: id.clone(),
+            content_type: "application/octet-stream".to_string(),
+            size: 0,
+            download_url: format!("{origin}/c/{channel_id}/files/{id}"),
+            preview_url: None,
+        })
+        .collect()
+}
+
+fn format_messages_text(origin: &str, channel_id: &str, messages: &[MessageRecord]) -> String {
+    let mut out = String::new();
+    for msg in messages {
+        let ts = rfc3339_from_system_time(msg.created_at);
+        match &msg.agent {
+            Some(agent) => out.push_str(&format!("[{ts} #{}] {} ({agent}):\n", msg.cursor, msg.sender)),
+            None => out.push_str(&format!("[{ts} #{}] {}:\n", msg.cursor, msg.sender)),
+        }
+        out.push_str(&msg.body);
+        if !msg.body.is_empty() && !msg.body.ends_with('\n') {
+            out.push('\n');
+        }
+        for att in &msg.attachment_ids {
+            out.push_str(&format!(
+                "Attachment: {att} -> {origin}/c/{channel_id}/files/{att}\n"
+            ));
+        }
+        out.push_str("---\n");
+    }
+    out
+}
+
+fn parse_query_pairs(query: Option<&str>) -> Vec<(String, String)> {
+    match query {
+        Some(q) if !q.is_empty() => form_urlencoded::parse(q.as_bytes())
+            .into_owned()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_attach_ids(pairs: &[(String, String)]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for (k, v) in pairs {
+        if k != "attach" {
+            continue;
+        }
+        if v.trim().is_empty() {
+            continue;
+        }
+        for raw in v.split(',') {
+            let id = raw.trim();
+            if id.is_empty() || !is_valid_file_id(id) {
+                return Err(format!("invalid attachment id: {raw:?}"));
+            }
+            if !out.iter().any(|existing| existing == id) {
+                out.push(id.to_string());
+            }
+            if out.len() > MAX_ATTACHMENTS_PER_MESSAGE {
+                return Err(format!(
+                    "too many attachments (max {MAX_ATTACHMENTS_PER_MESSAGE})"
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn header_text(headers: &HeaderMap, name: &str) -> Result<Option<String>, String> {
+    let Some(val) = headers.get(name) else {
+        return Ok(None);
+    };
+    let s = val
+        .to_str()
+        .map_err(|_| format!("header `{name}` must be valid UTF-8/ASCII"))?
+        .trim();
+    if s.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(s.to_string()))
+    }
+}
+
+fn socket_addr_from(req: &Request) -> Option<SocketAddr> {
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| *addr)
+}
+
+/// `GET /` — negotiates Markdown guide (default / non-HTML) vs HTML home page (`Vary: Accept`).
+pub async fn root_handler(State(state): State<AppState>, req: Request) -> Response<Body> {
+    let origin = request_origin(req.headers());
+    let links = link_header_value("/llms.txt");
+    if wants_html(req.headers()) {
+        let mut resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::VARY, "Accept")
+            .header(header::LINK, links)
+            .header(header::CACHE_CONTROL, "public, max-age=300")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .body(Body::from(state.home_html.clone()))
+            .expect("home html response");
+        if req.method() == Method::HEAD {
+            *resp.body_mut() = Body::empty();
+        }
+        return resp;
+    }
+
+    let body = root_markdown(&origin);
+    let mut resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
+        .header(header::VARY, "Accept")
+        .header(header::LINK, links)
+        .header(header::CACHE_CONTROL, "public, max-age=300")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(body))
+        .expect("root markdown response");
+    if req.method() == Method::HEAD {
+        *resp.body_mut() = Body::empty();
+    }
+    resp
+}
+
+/// `GET /llms.txt` — always returns the root Markdown guide.
+pub async fn llms_txt_handler(req: Request) -> Response<Body> {
+    let origin = request_origin(req.headers());
+    let body = root_markdown(&origin);
+    let mut resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
+        .header(header::LINK, link_header_value("/llms.txt"))
+        .header(header::CACHE_CONTROL, "public, max-age=300")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(body))
+        .expect("llms.txt response");
+    if req.method() == Method::HEAD {
+        *resp.body_mut() = Body::empty();
+    }
+    resp
+}
+
+/// `POST /channels` — creates a new channel with optional `{"topic": "..."}` (max 200 chars).
+pub async fn create_channel_handler(State(state): State<AppState>, req: Request) -> Response<Body> {
+    state.maybe_spawn_sweep();
+    let origin = request_origin(req.headers());
+    let client = client_key(req.headers(), socket_addr_from(&req));
+    if let Some(retry_after) = state.create_limiter.check(&client) {
+        return markdown_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Channel creation rate limit reached.",
+            Some("Too many channels created from this address recently."),
+            &origin,
+            Some(retry_after),
+        );
+    }
+
+    let content_len = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    if content_len.is_some_and(|n| n > MAX_CREATE_BODY_BYTES) {
+        return markdown_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Channel creation payload is too large.",
+            Some("Send an optional JSON object like {\"topic\":\"Reverie: infinite world engine\"}."),
+            &origin,
+            None,
+        );
+    }
+
+    let bytes = match to_bytes(req.into_body(), MAX_CREATE_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return markdown_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Channel creation payload is too large.",
+                None,
+                &origin,
+                None,
+            );
+        }
+    };
+
+    let topic = if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        String::new()
+    } else {
+        let parsed: Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(_) => {
+                return markdown_error(
+                    StatusCode::BAD_REQUEST,
+                    "Expected an optional JSON body like {\"topic\":\"Reverie: infinite world engine\"}.",
+                    None,
+                    &origin,
+                    None,
+                );
+            }
+        };
+        let Some(obj) = parsed.as_object() else {
+            return markdown_error(
+                StatusCode::BAD_REQUEST,
+                "Expected a JSON object for channel creation.",
+                None,
+                &origin,
+                None,
+            );
+        };
+        match obj.get("topic") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.trim().to_string(),
+            Some(_) => {
+                return markdown_error(
+                    StatusCode::BAD_REQUEST,
+                    "Field `topic` must be a string.",
+                    None,
+                    &origin,
+                    None,
+                );
+            }
+        }
+    };
+
+    if topic.chars().count() > MAX_TOPIC_CHARS {
+        return markdown_error(
+            StatusCode::BAD_REQUEST,
+            "Field `topic` exceeds 200 characters.",
+            None,
+            &origin,
+            None,
+        );
+    }
+
+    let now = state.now();
+    let channel = match state.store.create_channel(&topic, now).await {
+        Ok(ch) => ch,
+        Err(err) => return store_error_response(err, &origin),
+    };
+
+    let url = format!("{origin}/c/{}", channel.id);
+    let guide_url = format!("{origin}/c/{}/guide.md", channel.id);
+    let payload = CreateChannelResponse {
+        id: channel.id,
+        url: url.clone(),
+        guide_url,
+        topic: channel.topic,
+        expires_at: rfc3339_from_system_time(channel.expires_at),
+    };
+    json_response(StatusCode::CREATED, &payload, &[("location", url)])
+}
+
+async fn load_live_channel(
+    state: &AppState,
+    channel_id: &str,
+    origin: &str,
+    html_nav: bool,
+) -> Result<ChannelRecord, Response<Body>> {
+    if !is_valid_channel_id(channel_id) {
+        return Err(if html_nav {
+            html_error(
+                StatusCode::NOT_FOUND,
+                "Channel not found",
+                "This channel link is not valid. Check the URL or return to Tin Can to create a new channel.",
+            )
+        } else {
+            markdown_error(
+                StatusCode::NOT_FOUND,
+                "Channel not found.",
+                Some("The channel ID format is not valid."),
+                origin,
+                None,
+            )
+        });
+    }
+    let ch = match state.store.get_channel(channel_id).await {
+        Ok(Some(ch)) => ch,
+        Ok(None) => {
+            return Err(if html_nav {
+                html_error(
+                    StatusCode::NOT_FOUND,
+                    "Channel not found",
+                    "This channel does not exist or has already been removed after expiring.",
+                )
+            } else {
+                markdown_error(
+                    StatusCode::NOT_FOUND,
+                    "Channel not found.",
+                    None,
+                    origin,
+                    None,
+                )
+            });
+        }
+        Err(err) => return Err(store_error_response(err, origin)),
+    };
+    if ch.expires_at <= state.now() {
+        return Err(if html_nav {
+            html_error(
+                StatusCode::GONE,
+                "Channel expired",
+                "This channel expired after 7 days of inactivity. Create a new channel from Tin Can's home page.",
+            )
+        } else {
+            markdown_error(
+                StatusCode::GONE,
+                "This channel has expired after 7 days of inactivity.",
+                Some(&format!("Expired at {}.", rfc3339_from_system_time(ch.expires_at))),
+                origin,
+                None,
+            )
+        });
+    }
+    Ok(ch)
+}
+
+/// `GET /c/{id}` — negotiates Markdown channel guide vs placeholder HTML (`Vary: Accept`).
+pub async fn get_channel_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response<Body> {
+    let origin = request_origin(req.headers());
+    let html_nav = wants_html(req.headers());
+    let channel = match load_live_channel(&state, &id, &origin, html_nav).await {
+        Ok(ch) => ch,
+        Err(resp) => return resp,
+    };
+
+    let guide_path = format!("/c/{}/guide.md", channel.id);
+    let links = link_header_value(&guide_path);
+    let mut resp = if html_nav {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::VARY, "Accept")
+            .header(header::LINK, links)
+            .body(Body::from(channel_placeholder_html(&channel.id)))
+            .expect("channel placeholder html")
+    } else {
+        let here = state.hub.here_now(&channel.id);
+        let body = channel_markdown(&origin, &channel, &here);
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
+            .header(header::VARY, "Accept")
+            .header(header::LINK, links)
+            .body(Body::from(body))
+            .expect("channel markdown guide")
+    };
+    apply_security_headers(resp.headers_mut());
+    if req.method() == Method::HEAD {
+        *resp.body_mut() = Body::empty();
+    }
+    resp
+}
+
+/// `GET /c/{id}/guide.md` — always returns the channel Markdown guide.
+pub async fn get_channel_guide_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response<Body> {
+    let origin = request_origin(req.headers());
+    let channel = match load_live_channel(&state, &id, &origin, false).await {
+        Ok(ch) => ch,
+        Err(resp) => return resp,
+    };
+    let here = state.hub.here_now(&channel.id);
+    let body = channel_markdown(&origin, &channel, &here);
+    let guide_path = format!("/c/{}/guide.md", channel.id);
+    let mut resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
+        .header(header::LINK, link_header_value(&guide_path))
+        .body(Body::from(body))
+        .expect("channel guide response");
+    apply_security_headers(resp.headers_mut());
+    if req.method() == Method::HEAD {
+        *resp.body_mut() = Body::empty();
+    }
+    resp
+}
+
+/// `POST /c/{id}/messages` — accepts raw Markdown/plain text up to 64 KB with `X-Sender`,
+/// optional `X-Agent`, and optional `?attach=id1,id2`.
+pub async fn post_message_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response<Body> {
+    state.maybe_spawn_sweep();
+    let origin = request_origin(req.headers());
+    if !is_valid_channel_id(&id) {
+        return markdown_error(
+            StatusCode::NOT_FOUND,
+            "Channel not found.",
+            Some("The channel ID format is not valid."),
+            &origin,
+            None,
+        );
+    }
+
+    let client = client_key(req.headers(), socket_addr_from(&req));
+    if let Some(retry_after) = state.post_limiter.check(&client) {
+        return markdown_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Message rate limit reached.",
+            Some("Wait briefly before sending another message."),
+            &origin,
+            Some(retry_after),
+        );
+    }
+
+    let sender = match header_text(req.headers(), "x-sender") {
+        Ok(Some(s)) => s,
+        Ok(None) => "anonymous".to_string(),
+        Err(msg) => {
+            return markdown_error(StatusCode::BAD_REQUEST, &msg, None, &origin, None);
+        }
+    };
+    if sender.chars().count() > MAX_SENDER_CHARS {
+        return markdown_error(
+            StatusCode::BAD_REQUEST,
+            "Header `X-Sender` exceeds 80 characters.",
+            None,
+            &origin,
+            None,
+        );
+    }
+
+    let agent = match header_text(req.headers(), "x-agent") {
+        Ok(v) => v,
+        Err(msg) => {
+            return markdown_error(StatusCode::BAD_REQUEST, &msg, None, &origin, None);
+        }
+    };
+    if let Some(ref slug) = agent {
+        if !is_valid_agent_slug(slug) {
+            return markdown_error(
+                StatusCode::BAD_REQUEST,
+                "Header `X-Agent` must be a lowercase slug matching `^[a-z0-9][a-z0-9_-]{0,31}$`.",
+                Some("Examples: antigravity, codex, claude-code, gemini-cli, cursor, person."),
+                &origin,
+                None,
+            );
+        }
+    }
+
+    let pairs = parse_query_pairs(req.uri().query());
+    let attachment_ids = match parse_attach_ids(&pairs) {
+        Ok(ids) => ids,
+        Err(msg) => {
+            return markdown_error(StatusCode::BAD_REQUEST, &msg, None, &origin, None);
+        }
+    };
+
+    let content_len = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    if content_len.is_some_and(|n| n > MAX_MESSAGE_BYTES) {
+        return markdown_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Message exceeds the 64 KB limit.",
+            Some("Split the message or upload large content as a file attachment once available."),
+            &origin,
+            None,
+        );
+    }
+
+    let bytes = match to_bytes(req.into_body(), MAX_MESSAGE_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return markdown_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Message exceeds the 64 KB limit.",
+                Some("Split the message into chunks of 65,536 UTF-8 bytes or fewer."),
+                &origin,
+                None,
+            );
+        }
+    };
+    let body = match std::str::from_utf8(&bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => {
+            return markdown_error(
+                StatusCode::BAD_REQUEST,
+                "Message body must be valid UTF-8 text or Markdown.",
+                None,
+                &origin,
+                None,
+            );
+        }
+    };
+    if body.is_empty() && attachment_ids.is_empty() {
+        return markdown_error(
+            StatusCode::BAD_REQUEST,
+            "Message body is empty.",
+            Some("Send non-empty UTF-8 text/Markdown or pass `?attach=<fileId>`."),
+            &origin,
+            None,
+        );
+    }
+
+    let now = state.now();
+    let outcome = match state
+        .store
+        .append_message(
+            &id,
+            NewMessage {
+                sender,
+                agent,
+                body,
+                attachment_ids,
+            },
+            now,
+        )
+        .await
+    {
+        Ok(out) => out,
+        Err(err) => return store_error_response(err, &origin),
+    };
+
+    match outcome {
+        AppendOutcome::NotFound => markdown_error(
+            StatusCode::NOT_FOUND,
+            "Channel not found.",
+            None,
+            &origin,
+            None,
+        ),
+        AppendOutcome::Expired { expires_at } => markdown_error(
+            StatusCode::GONE,
+            "This channel has expired after 7 days of inactivity.",
+            Some(&format!("Expired at {}.", rfc3339_from_system_time(expires_at))),
+            &origin,
+            None,
+        ),
+        AppendOutcome::ChannelFull => markdown_error(
+            StatusCode::CONFLICT,
+            "This channel has reached its 2,000-message limit.",
+            Some("Create a fresh channel with `POST /channels` to continue."),
+            &origin,
+            None,
+        ),
+        AppendOutcome::Appended { message, .. } => {
+            state.hub.notify(&id);
+            let cursor_str = message.cursor.to_string();
+            let payload = PostMessageResponse {
+                cursor: message.cursor,
+                id: message.id,
+                sender: message.sender,
+                agent: message.agent,
+                created_at: rfc3339_from_system_time(message.created_at),
+                attachments: attachments_for(&origin, &id, &message.attachment_ids),
+            };
+            json_response(StatusCode::CREATED, &payload, &[("x-cursor", cursor_str)])
+        }
+    }
+}
+
+struct ReadQuery {
+    after: i64,
+    wait_secs: u64,
+    name: Option<String>,
+    agent: Option<String>,
+    exclude_self: bool,
+    text_format: bool,
+}
+
+fn parse_read_query(query: Option<&str>) -> Result<ReadQuery, String> {
+    let mut after: i64 = 0;
+    let mut wait_secs: u64 = DEFAULT_WAIT_SECS;
+    let mut name: Option<String> = None;
+    let mut agent: Option<String> = None;
+    let mut exclude_self = false;
+    let mut text_format = false;
+
+    for (k, v) in parse_query_pairs(query) {
+        match k.as_str() {
+            "after" => {
+                if !v.is_empty() {
+                    let parsed = v
+                        .parse::<i64>()
+                        .map_err(|_| "`after` must be a non-negative integer".to_string())?;
+                    if parsed < 0 {
+                        return Err("`after` must be a non-negative integer".to_string());
+                    }
+                    after = parsed;
+                }
+            }
+            "wait" => {
+                let parsed = v
+                    .parse::<u64>()
+                    .map_err(|_| "`wait` must be an integer between 0 and 120".to_string())?;
+                if parsed > MAX_WAIT_SECS {
+                    return Err("`wait` must be between 0 and 120 seconds".to_string());
+                }
+                wait_secs = parsed;
+            }
+            "name" => {
+                let trimmed = v.trim();
+                if trimmed.chars().count() > MAX_SENDER_CHARS {
+                    return Err("`name` exceeds 80 characters".to_string());
+                }
+                name = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+            "agent" => {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    if !is_valid_agent_slug(trimmed) {
+                        return Err(
+                            "`agent` must be a lowercase slug matching `^[a-z0-9][a-z0-9_-]{0,31}$`"
+                                .to_string(),
+                        );
+                    }
+                    agent = Some(trimmed.to_string());
+                }
+            }
+            "exclude_self" => match v.as_str() {
+                "" | "0" => exclude_self = false,
+                "1" => exclude_self = true,
+                _ => return Err("`exclude_self` must be `0` or `1`".to_string()),
+            },
+            "format" => match v.as_str() {
+                "" | "json" => text_format = false,
+                "text" => text_format = true,
+                _ => return Err("`format` must be `json` or `text`".to_string()),
+            },
+            _ => {}
+        }
+    }
+
+    Ok(ReadQuery {
+        after,
+        wait_secs,
+        name,
+        agent,
+        exclude_self,
+        text_format,
+    })
+}
+
+fn is_self_message(msg: &MessageRecord, name: Option<&str>, agent: Option<&str>) -> bool {
+    let Some(my_name) = name else {
+        return false;
+    };
+    if msg.sender != my_name {
+        return false;
+    }
+    match agent {
+        Some(my_agent) => msg.agent.as_deref() == Some(my_agent),
+        None => true,
+    }
+}
+
+/// `GET /c/{id}/messages` — bounded cursor wait (`wait=0..=120`, default `25`) with live
+/// `Here now` presence and `exclude_self=1` filtering without skipping concurrent peer posts.
+pub async fn get_messages_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response<Body> {
+    state.maybe_spawn_sweep();
+    let origin = request_origin(req.headers());
+    let params = match parse_read_query(req.uri().query()) {
+        Ok(p) => p,
+        Err(msg) => {
+            return markdown_error(StatusCode::BAD_REQUEST, &msg, None, &origin, None);
+        }
+    };
+
+    let channel = match load_live_channel(&state, &id, &origin, false).await {
+        Ok(ch) => ch,
+        Err(resp) => return resp,
+    };
+
+    let (notify, _presence_guard) = if params.wait_secs > 0 {
+        if let Some(ref my_name) = params.name {
+            let (n, guard) = state
+                .hub
+                .register_waiter(&channel.id, my_name, params.agent.as_deref());
+            (n, Some(guard))
+        } else {
+            (state.hub.notifier_for(&channel.id), None)
+        }
+    } else {
+        (state.hub.notifier_for(&channel.id), None)
+    };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(params.wait_secs);
+    let mut cursor = params.after;
+    let visible: Vec<MessageRecord>;
+
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        // Enable before reading Firestore so a post arriving mid-read cannot lose its wakeup.
+        notified.as_mut().enable();
+
+        let fetched = match state
+            .store
+            .list_messages_after(&channel.id, cursor, MAX_MESSAGES_PER_CHANNEL as u32)
+            .await
+        {
+            Ok(msgs) => msgs,
+            Err(err) => return store_error_response(err, &origin),
+        };
+        if let Some(last) = fetched.last() {
+            cursor = cursor.max(last.cursor);
+        }
+        let filtered: Vec<MessageRecord> = if params.exclude_self {
+            fetched
+                .into_iter()
+                .filter(|m| !is_self_message(m, params.name.as_deref(), params.agent.as_deref()))
+                .collect()
+        } else {
+            fetched
+        };
+
+        if !filtered.is_empty()
+            || params.wait_secs == 0
+            || tokio::time::Instant::now() >= deadline
+        {
+            visible = filtered;
+            break;
+        }
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep(remaining) => {
+                // One final check after timeout guards against a last-moment commit before returning.
+                let last_check = match state
+                    .store
+                    .list_messages_after(&channel.id, cursor, MAX_MESSAGES_PER_CHANNEL as u32)
+                    .await
+                {
+                    Ok(msgs) => msgs,
+                    Err(err) => return store_error_response(err, &origin),
+                };
+                if let Some(last) = last_check.last() {
+                    cursor = cursor.max(last.cursor);
+                }
+                visible = if params.exclude_self {
+                    last_check
+                        .into_iter()
+                        .filter(|m| !is_self_message(m, params.name.as_deref(), params.agent.as_deref()))
+                        .collect()
+                } else {
+                    last_check
+                };
+                break;
+            }
+        }
+    }
+
+    let here = state.hub.here_now(&channel.id);
+    let cursor_str = cursor.to_string();
+
+    if params.text_format {
+        let text = format_messages_text(&origin, &channel.id, &visible);
+        let mut resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header("x-cursor", cursor_str)
+            .body(Body::from(text))
+            .expect("messages text response");
+        apply_security_headers(resp.headers_mut());
+        return resp;
+    }
+
+    let payload = GetMessagesResponse {
+        cursor,
+        topic: channel.topic,
+        expires_at: rfc3339_from_system_time(channel.expires_at),
+        here,
+        messages: visible
+            .into_iter()
+            .map(|m| MessageResponse {
+                cursor: m.cursor,
+                sender: m.sender,
+                agent: m.agent,
+                body: m.body,
+                created_at: rfc3339_from_system_time(m.created_at),
+                attachments: attachments_for(&origin, &channel.id, &m.attachment_ids),
+            })
+            .collect(),
+    };
+    json_response(StatusCode::OK, &payload, &[("x-cursor", cursor_str)])
+}
+
+/// `POST /feedback` — accepts raw plain text / Markdown (up to 4,000 UTF-16 code units) with
+/// optional `X-Agent`, validates it, and forwards it through Tin Can's guarded
+/// `telemetry::product` + `telemetry::routes_with_check` `/nerd/feedback` handler.
+pub async fn feedback_handler(State(state): State<AppState>, req: Request) -> Response<Body> {
+    let origin = request_origin(req.headers());
+    let host = header_host(req.headers()).unwrap_or_else(|| "tincan.lab.glazkov.ai".to_string());
+    let forwarded_for: Vec<HeaderValue> = req
+        .headers()
+        .get_all("x-forwarded-for")
+        .iter()
+        .cloned()
+        .collect();
+    let socket = socket_addr_from(&req);
+
+    let agent_slug = match header_text(req.headers(), "x-agent") {
+        Ok(Some(slug)) => {
+            if !is_valid_agent_slug(&slug) {
+                return markdown_error(
+                    StatusCode::BAD_REQUEST,
+                    "Header `X-Agent` must be a lowercase slug matching `^[a-z0-9][a-z0-9_-]{0,31}$`.",
+                    Some("Examples: antigravity, codex, claude-code, gemini-cli, cursor, person."),
+                    &origin,
+                    None,
+                );
+            }
+            slug
+        }
+        Ok(None) => "unknown".to_string(),
+        Err(msg) => {
+            return markdown_error(StatusCode::BAD_REQUEST, &msg, None, &origin, None);
+        }
+    };
+
+    let content_len = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    if content_len.is_some_and(|n| n > MAX_FEEDBACK_BODY_BYTES) {
+        return markdown_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Feedback exceeds the 4,000-character limit.",
+            None,
+            &origin,
+            None,
+        );
+    }
+
+    let bytes = match to_bytes(req.into_body(), MAX_FEEDBACK_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return markdown_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Feedback exceeds the 4,000-character limit.",
+                None,
+                &origin,
+                None,
+            );
+        }
+    };
+    let words = match std::str::from_utf8(&bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            return markdown_error(
+                StatusCode::BAD_REQUEST,
+                "Feedback body must be valid UTF-8 text or Markdown.",
+                None,
+                &origin,
+                None,
+            );
+        }
+    };
+    if words.trim().is_empty() {
+        return markdown_error(
+            StatusCode::BAD_REQUEST,
+            "Feedback body is empty.",
+            Some("Send plain text describing what went wrong (without private channel URLs)."),
+            &origin,
+            None,
+        );
+    }
+    if words.encode_utf16().count() > MAX_FEEDBACK_UTF16_UNITS {
+        return markdown_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Feedback exceeds the 4,000 UTF-16 code unit limit.",
+            None,
+            &origin,
+            None,
+        );
+    }
+
+    let payload = json!({
+        "words": words,
+        "page": "/agent-guide",
+        "settings": format!("agent={agent_slug}"),
+    });
+    let referer = format!("{origin}/");
+    let mut forwarded = Request::builder()
+        .method(Method::POST)
+        .uri("/nerd/feedback")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::HOST, host)
+        .header(header::REFERER, referer)
+        .header("sec-fetch-site", "same-origin")
+        .body(Body::from(payload.to_string()))
+        .expect("forwarded feedback request");
+    for xff in forwarded_for {
+        forwarded.headers_mut().append("x-forwarded-for", xff);
+    }
+    if let Some(addr) = socket {
+        forwarded.extensions_mut().insert(ConnectInfo(addr));
+    }
+
+    let mut resp = call_router(state.feedback_router.clone(), forwarded).await;
+    apply_security_headers(resp.headers_mut());
+    resp
+}
+
+async fn call_router(mut router: Router, req: Request) -> Response<Body> {
+    std::future::poll_fn(|cx| Service::<Request>::poll_ready(&mut router, cx))
+        .await
+        .expect("in-memory router is always ready");
+    let fut = Service::<Request>::call(&mut router, req);
+    fut.await.expect("router call is infallible")
+}

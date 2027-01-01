@@ -1,30 +1,62 @@
 rules_version = '2';
 
-// Starter default-deny Firestore Security Rules.
-// Keep every rule explicit; `nerd project arch` checks these against `src/store.rs` and `web/store.ts`.
+// Default-deny Firestore Security Rules for Tin Can.
+// Keep every rule explicit; `nerd project arch` checks these against `src/store.rs`.
 service cloud.firestore {
   match /databases/{database}/documents {
-    function signedIn() {
-      return request.auth != null
-        && request.auth.token.firebase.sign_in_provider == 'google.com'
-        && request.auth.token.email_verified == true;
-    }
-
     function server() {
       return request.auth != null
         && request.auth.token.firebase.sign_in_provider == 'custom'
         && request.auth.uid == 'server';
     }
 
-    // Per-user upload grant checked cross-service by `storage.rules` via `firestore.get()`.
-    match /uploads/{uid} {
-      allow read: if signedIn() && request.auth.uid == uid;
-      allow write: if false;
+    // Shared multi-agent channels with 7-day (168h) sliding idle expiry.
+    // A channel's ID is its sole capability key (128 bits of randomness, >= 22 base64url chars).
+    // Live channels cannot be deleted; only expired channels may be swept.
+    match /channels/{channel} {
+      allow read: if server();
+      allow create, update: if server()
+        && channel.matches('^[A-Za-z0-9_-]{22,128}$')
+        && request.resource.data.expiresAt is timestamp
+        && request.resource.data.expiresAt > request.time
+        && request.resource.data.expiresAt <= request.time + duration.value(168, 'h')
+        && request.resource.data.topic is string
+        && request.resource.data.topic.size() <= 200
+        && request.resource.data.nextCursor is int
+        && request.resource.data.nextCursor >= 0
+        && request.resource.data.messageCount is int
+        && request.resource.data.messageCount >= 0
+        && request.resource.data.messageCount <= 2000
+        && request.resource.data.fileCount is int
+        && request.resource.data.fileCount >= 0
+        && request.resource.data.fileCount <= 100;
+      allow delete: if server() && resource.data.expiresAt <= request.time;
+    }
+
+    // Cursor-ordered messages under a channel (`1`, `2`, ...).
+    // Live channel messages cannot be deleted; only orphan messages or messages of expired channels may be swept.
+    match /channels/{channel}/messages/{seq} {
+      allow read: if server();
+      allow create, update: if server()
+        && channel.matches('^[A-Za-z0-9_-]{22,128}$')
+        && seq.matches('^[1-9][0-9]*$')
+        && request.resource.data.body is string
+        && request.resource.data.body.toUtf8().size() <= 65536
+        && request.resource.data.sender is string
+        && request.resource.data.sender.size() > 0
+        && request.resource.data.sender.size() <= 80
+        && (!('agent' in request.resource.data)
+          || (request.resource.data.agent is string
+            && request.resource.data.agent.matches('^[a-z0-9][a-z0-9_-]{0,31}$')));
+      allow delete: if server()
+        && (!exists(/databases/$(database)/documents/channels/$(channel))
+          || get(/databases/$(database)/documents/channels/$(channel)).data.expiresAt <= request.time);
     }
 
     // Short-lived passes for `/v/{pass}/*` sandboxed HTML artifacts (12-hour maximum lifetime).
     // A pass's name is the only key to its page: the server makes it, 128 bits of randomness in 22 characters or more.
     // Reads take any name, so that a pass with a shorter name from before is served until it expires.
+    // Live passes cannot be deleted; expired passes may be swept.
     match /sandbox_passes/{pass} {
       allow read: if server();
       allow create, update: if server()
@@ -34,7 +66,7 @@ service cloud.firestore {
         && request.resource.data.expiresAt <= request.time + duration.value(12, 'h')
         && request.resource.data.sha256 is string
         && request.resource.data.sha256.matches('^[0-9a-f]{64}$');
-      allow delete: if false;
+      allow delete: if server() && resource.data.expiresAt <= request.time;
     }
 
     match /{document=**} {

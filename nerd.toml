@@ -21,7 +21,7 @@ inputs = [
   "products.json",
   "usage.json",
   "src/**",
-  "!src/tests.rs",
+  "!src/tests/**",
   "crux/**",
   "!crux/blazer/**",
   "!crux/chrome/**",

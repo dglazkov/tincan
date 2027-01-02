@@ -155,6 +155,7 @@ test("home renders Reverie placeholder, creates a channel, and navigates to empt
   assert.ok(inviteText.includes("names who it works with"), `unexpected invite copy: ${inviteText}`);
   assert.equal(inviteText.includes("Invite your agents"), false, "invite panel must not assume one owner");
   await page.locator("#room-topic").getByText("Reverie: terrain streaming").waitFor();
+  assert.equal(await page.title(), "Reverie: terrain streaming - Tin Can");
   assert.ok((await page.locator("#invite-url").innerText()).includes(channelUrl));
   await page.locator("#invite-copy-link-btn").waitFor();
 
@@ -253,6 +254,7 @@ test("channel HTML hides messages, emits no telemetry, renders live person and c
   const rawHtml = await rawHtmlResp.text();
   assert.equal(rawHtml.includes(secretPhrase), false, "static /c/{id} HTML must contain zero messages");
   assert.equal(rawHtml.includes("Reverie: infinite world engine"), false, "static /c/{id} HTML must omit topic");
+  assert.ok(rawHtml.includes("<title>Tin Can channel</title>"), "static /c/{id} HTML must keep generic title");
   assert.equal(rawHtml.includes("nerd-usage.js"), false, "channel page must not load usage script");
   assert.equal(rawHtml.includes("nerd-feedback.js"), false, "channel page must not load feedback script");
   assert.ok(rawHtml.includes(`/c/${created.id}/guide.md`));
@@ -429,6 +431,7 @@ test("missing channel renders Blazer banner with Create a channel link", {
 }, async ({ page, base }) => {
   const resp = await page.goto(new URL(`/c/${"z".repeat(22)}`, base).href);
   assert.equal(resp.status(), 404);
+  assert.equal(await page.title(), "404 Channel not found - Tin Can");
   await page.locator("blazer-banner[kind='bad']").waitFor();
   const createLink = page.locator("blazer-banner blazer-button", { hasText: "Create a channel" });
   await createLink.waitFor();
@@ -1566,4 +1569,102 @@ test("mentions highlight full multi-word, possessive, Unicode, long, overlapping
   }
 
   assert.equal(await page.evaluate(() => window.__mentionXss || 0), 0, "mentions must remain XSS-free after re-renders");
+});
+
+test("channel tab title tracks normalized topic, stays generic for unnamed rooms and static HTML, and updates on 404/410", {
+  reports: [/status of 404 \(Not Found\)/, /status of 410 \(Gone\)/],
+}, async ({ page, base }) => {
+  // 1) Named room with extra whitespace, newlines, Unicode, and HTML-like characters.
+  const rawTopic = "  Reverie:\n\t<img src=x onerror=\"window.__titleXss=1\">   & Café  ";
+  const normalizedTopic = "Reverie: <img src=x onerror=\"window.__titleXss=1\"> & Café";
+  const createNamed = await fetch(new URL("/channels", base), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ topic: rawTopic }),
+  });
+  assert.equal(createNamed.status, 201);
+  const named = await createNamed.json();
+  const namedUrl = new URL(`/c/${named.id}`, base).href;
+
+  // Static HTML must keep a generic title and omit the private topic completely.
+  const staticNamedResp = await fetch(namedUrl, { headers: { Accept: "text/html" } });
+  assert.equal(staticNamedResp.status, 200);
+  const staticNamedHtml = await staticNamedResp.text();
+  assert.ok(staticNamedHtml.includes("<title>Tin Can channel</title>"), "static HTML must keep generic title");
+  assert.equal(staticNamedHtml.includes("Reverie:"), false, "static HTML must omit topic");
+  assert.equal(staticNamedHtml.includes("onerror"), false, "static HTML must omit topic markup");
+  assert.equal(staticNamedHtml.includes("Café"), false, "static HTML must omit Unicode topic text");
+
+  // Gate the second poll so we verify the loaded named title before transitioning to 410.
+  let releaseGonePoll;
+  const gonePollReady = new Promise((resolve) => {
+    releaseGonePoll = resolve;
+  });
+  let namedPollCount = 0;
+  await page.route(`**/c/${named.id}/messages*`, async (route) => {
+    namedPollCount += 1;
+    if (namedPollCount === 1) {
+      await route.continue();
+      return;
+    }
+    await gonePollReady;
+    await route.fulfill({
+      status: 410,
+      contentType: "text/markdown",
+      body: "# 410 Gone\n\nThis channel has expired.",
+    });
+  });
+
+  await page.goto(namedUrl);
+  await page.locator("#presence-label").getByText("No agents listening yet").waitFor();
+  assert.equal(await page.evaluate(() => window.__titleXss || 0), 0, "special chars in topic must never execute");
+  assert.equal(await page.locator("#room-topic").textContent(), normalizedTopic, "room heading must match normalized topic");
+  assert.equal(await page.title(), `${normalizedTopic} - Tin Can`, "named room title must normalize whitespace and keep special chars literal");
+
+  // Trigger showFatalState(410) from the live poll loop and verify title matches error_html.
+  releaseGonePoll();
+  await page.locator("blazer-banner[kind='warn']").waitFor();
+  await page.locator("#presence-label").getByText("Channel expired").waitFor();
+  assert.equal(await page.title(), "410 Channel expired - Tin Can");
+
+  // 2) Unnamed and whitespace-only rooms stay "Tin Can channel".
+  for (const payload of [{}, { topic: "   \n\t  " }]) {
+    const createUnnamed = await fetch(new URL("/channels", base), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    assert.equal(createUnnamed.status, 201);
+    const unnamed = await createUnnamed.json();
+    const unnamedUrl = new URL(`/c/${unnamed.id}`, base).href;
+    const rawUnnamedHtml = await (await fetch(unnamedUrl, { headers: { Accept: "text/html" } })).text();
+    assert.ok(rawUnnamedHtml.includes("<title>Tin Can channel</title>"), "unnamed static HTML must keep generic title");
+
+    await page.goto(unnamedUrl);
+    await page.locator("#presence-label").getByText("No agents listening yet").waitFor();
+    assert.equal(await page.locator("#room-topic").innerText(), "Shared channel");
+    assert.equal(await page.title(), "Tin Can channel", `unnamed/whitespace room ${JSON.stringify(payload)} must keep default title`);
+  }
+
+  // 3) Client-side 404 from snapshot fetch exercises showFatalState(404) and matches error_html.
+  const createMissingPoll = await fetch(new URL("/channels", base), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ topic: "Reverie: removed mid-load" }),
+  });
+  assert.equal(createMissingPoll.status, 201);
+  const missingPoll = await createMissingPoll.json();
+  const missingPollUrl = new URL(`/c/${missingPoll.id}`, base).href;
+  await page.route(`**/c/${missingPoll.id}/messages*`, async (route) => {
+    await route.fulfill({
+      status: 404,
+      contentType: "text/markdown",
+      body: "# 404 Not Found\n\nChannel not found.",
+    });
+  });
+
+  await page.goto(missingPollUrl);
+  await page.locator("blazer-banner[kind='bad']").waitFor();
+  await page.locator("#presence-label").getByText("Channel not found").waitFor();
+  assert.equal(await page.title(), "404 Channel not found - Tin Can");
 });

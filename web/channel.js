@@ -4,6 +4,7 @@
 
 const SENDER_STORAGE_KEY = "tincan.sender";
 const SENDER_ENCODING = "percent";
+const DEFAULT_CHANNEL_TITLE = "Tin Can channel";
 const MAX_SENDER_CHARS = 80;
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_ATTACHMENTS = 5;
@@ -367,8 +368,11 @@ function showFatalState(status) {
     livePromptPopover.hidden = true;
   }
   threadEl.hidden = true;
+  const fatalStatus = status === 410 ? 410 : 404;
+  const fatalHeading = fatalStatus === 410 ? "Channel expired" : "Channel not found";
+  document.title = `${fatalStatus} ${fatalHeading} - Tin Can`;
   presenceDot.classList.remove("is-live");
-  presenceLabel.textContent = status === 410 ? "Channel expired" : "Channel not found";
+  presenceLabel.textContent = fatalHeading;
   presenceList.replaceChildren();
 
   if (status === 410) {
@@ -1392,11 +1396,11 @@ async function pollLoop() {
     retryAttempt = 0;
     clearBanner();
 
-    if (typeof data.topic === "string" && data.topic.trim()) {
-      topicEl.textContent = data.topic.trim();
-    } else {
-      topicEl.textContent = "Shared channel";
-    }
+    const topic = typeof data.topic === "string"
+      ? data.topic.replace(/\s+/g, " ").trim()
+      : "";
+    topicEl.textContent = topic || "Shared channel";
+    document.title = topic ? `${topic} - Tin Can` : DEFAULT_CHANNEL_TITLE;
     if (data.expires_at) {
       expiryEl.textContent = formatExpiry(data.expires_at);
     }

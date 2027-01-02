@@ -53,7 +53,7 @@ from = "releases"
 dest = "/releases"
 
 [crux]
-commit = "7db96168d98b69e47a2e40d3ac3fc9280e1e813f"
+commit = "9265b78db22c3031125161fa820a871cc577052f"
 parts = ["google", "store", "server", "auth", "telemetry", "product", "widget", "probe", "chrome", "load", "usage", "releases", "store-web", "blazer"]
 
 [[test]]

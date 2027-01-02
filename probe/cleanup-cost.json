@@ -1,0 +1,117 @@
+{
+ "main": "file_lists",
+ "numbers": [
+  {
+   "name": "file_lists",
+   "unit": "lists",
+   "value": 1,
+   "spread": [
+    1,
+    1
+   ],
+   "better": "lower",
+   "baseline": {
+    "value": 1,
+    "worst": 1
+   },
+   "ideal": 1,
+   "noise": 0
+  },
+  {
+   "name": "list_requests",
+   "unit": "lists",
+   "value": 5,
+   "spread": [
+    5,
+    5
+   ],
+   "better": "lower",
+   "baseline": {
+    "value": 5,
+    "worst": 5
+   },
+   "ideal": 3,
+   "noise": 0
+  },
+  {
+   "name": "room_lists",
+   "unit": "lists",
+   "value": 2,
+   "spread": [
+    2,
+    2
+   ],
+   "better": "lower",
+   "baseline": {
+    "value": 2,
+    "worst": 2
+   },
+   "ideal": 1,
+   "noise": 0
+  },
+  {
+   "name": "preview_lists",
+   "unit": "lists",
+   "value": 2,
+   "spread": [
+    2,
+    2
+   ],
+   "better": "lower",
+   "baseline": {
+    "value": 2,
+    "worst": 2
+   },
+   "ideal": 1,
+   "noise": 0
+  },
+  {
+   "name": "cleanup_reads",
+   "unit": "reads",
+   "value": 27,
+   "spread": [
+    27,
+    27
+   ],
+   "better": "lower",
+   "baseline": {
+    "value": 27,
+    "worst": 27
+   },
+   "ideal": 14,
+   "noise": 0
+  },
+  {
+   "name": "cleanup_writes",
+   "unit": "writes",
+   "value": 0,
+   "spread": [
+    0,
+    0
+   ],
+   "better": "lower",
+   "baseline": {
+    "value": 0,
+    "worst": 0
+   },
+   "ideal": 0,
+   "noise": 0
+  },
+  {
+   "name": "second_check_lists",
+   "unit": "lists",
+   "value": 0,
+   "spread": [
+    0,
+    0
+   ],
+   "better": "lower",
+   "baseline": {
+    "value": 0,
+    "worst": 0
+   },
+   "ideal": 0,
+   "noise": 0
+  }
+ ]
+}

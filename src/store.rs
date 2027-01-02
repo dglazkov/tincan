@@ -1849,6 +1849,12 @@ pub async fn record_file(
                         expires_at: channel.expires_at,
                     });
                 }
+                if channel.file_count < 0 {
+                    return Err(Error::Unreached(format!(
+                        "channel {channel_id} has negative fileCount: {}",
+                        channel.file_count
+                    )));
+                }
                 if channel.file_count >= MAX_FILES_PER_CHANNEL {
                     return Ok(RecordFileOutcome::TooManyFiles);
                 }
@@ -2121,9 +2127,18 @@ async fn delete_channel_files(
     Ok(total)
 }
 
+/// Returns true only when a channel document explicitly records an integer `fileCount` of `0`.
+/// Missing, null, non-integer, negative, or positive counts all return `false` so cleanup
+/// scans the room's `files` subcollection rather than risking a missed live blob reference.
+fn is_proven_empty_channel(doc: &Document) -> bool {
+    matches!(doc.fields.get("fileCount").and_then(Value::as_i64), Some(0))
+}
+
 /// Lists every live `sha256` hash referenced by either any remaining `channels/{channel}/files/*`
-/// document OR any unexpired `sandbox_passes/*` document. Fails loudly rather than returning a
-/// partial set if pagination loops unexpectedly so orphan pruning never deletes live blobs.
+/// document OR any unexpired `sandbox_passes/*` document. Skips the `files` subcollection list
+/// only for channels explicitly proven empty (`fileCount == 0`); fails loudly rather than
+/// returning a partial set if pagination loops unexpectedly so orphan pruning never deletes live
+/// blobs.
 // arch: reads channel at channels/{channel}
 // arch: reads channel-file at channels/{channel}/files/{file}
 // arch: reads sandbox-pass at sandbox_passes/{pass}
@@ -2143,11 +2158,14 @@ pub async fn list_live_blob_hashes(
                     page_size: Some(SWEEP_PAGE_SIZE),
                     page_token: ch_token.clone(),
                     order_by: None,
-                    mask: Some(vec!["expiresAt".to_string()]),
+                    mask: Some(vec!["expiresAt".to_string(), "fileCount".to_string()]),
                 },
             )
             .await?;
         for ch_doc in page.docs {
+            if is_proven_empty_channel(&ch_doc) {
+                continue;
+            }
             let files_col = format!("{CHANNELS_COLLECTION}/{}/{FILES_SUBCOLLECTION}", ch_doc.id());
             let mut file_token: Option<String> = None;
             let mut seen_file_tokens = HashSet::new();
@@ -2702,6 +2720,96 @@ pub(crate) mod test_support {
             .expect("set channel members");
     }
 
+    /// Returns the Firestore REST document path prefix for a project (used by test counting proxies).
+    pub fn doc_prefix(project: &str) -> String {
+        format!("/v1/projects/{project}/databases/(default)/documents")
+    }
+
+    /// Seeds a raw channel document via the emulator owner endpoint so tests can inject missing,
+    /// null, string, double, boolean, or negative `fileCount` values directly.
+    pub async fn seed_raw_channel(emu_host: &str, project: &str, channel_id: &str, fields: Value) {
+        let client = reqwest::Client::new();
+        let url = format!(
+            "http://{emu_host}{}/{CHANNELS_COLLECTION}/{channel_id}",
+            doc_prefix(project)
+        );
+        let resp = client
+            .patch(url)
+            .bearer_auth("owner")
+            .header("content-type", "application/json")
+            .body(json!({ "fields": fields }).to_string())
+            .send()
+            .await
+            .expect("seed raw channel send");
+        assert!(
+            resp.status().is_success(),
+            "seed raw channel {channel_id} failed: {} {}",
+            resp.status(),
+            resp.text().await.unwrap_or_default()
+        );
+    }
+
+    /// Seeds a raw channel file document via the emulator owner endpoint.
+    pub async fn seed_raw_file(
+        emu_host: &str,
+        project: &str,
+        channel_id: &str,
+        file_id: &str,
+        fields: Value,
+    ) {
+        let client = reqwest::Client::new();
+        let url = format!(
+            "http://{emu_host}{}/{CHANNELS_COLLECTION}/{channel_id}/{FILES_SUBCOLLECTION}/{file_id}",
+            doc_prefix(project)
+        );
+        let resp = client
+            .patch(url)
+            .bearer_auth("owner")
+            .header("content-type", "application/json")
+            .body(json!({ "fields": fields }).to_string())
+            .send()
+            .await
+            .expect("seed raw file send");
+        assert!(
+            resp.status().is_success(),
+            "seed raw file {channel_id}/{file_id} failed: {} {}",
+            resp.status(),
+            resp.text().await.unwrap_or_default()
+        );
+    }
+
+    /// Classifies a Firestore REST proxy request path into list/write buckets for tests.
+    pub fn classify_proxy_doc_path(path: &str, method: &str, doc_prefix: &str) -> &'static str {
+        if path == format!("{doc_prefix}:commit") && method == "POST" {
+            return "commit";
+        }
+        let Some(rel) = path.strip_prefix(&format!("{doc_prefix}/")) else {
+            return "other";
+        };
+        if path.ends_with(":runQuery") {
+            return "query";
+        }
+        let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+        if method == "GET" && segs.len() % 2 == 1 {
+            if rel == CHANNELS_COLLECTION {
+                "room_list"
+            } else if rel == PASSES_COLLECTION {
+                "preview_list"
+            } else if segs.len() == 3
+                && segs[0] == CHANNELS_COLLECTION
+                && segs[2] == FILES_SUBCOLLECTION
+            {
+                "file_list"
+            } else {
+                "other_list"
+            }
+        } else if matches!(method, "POST" | "PATCH" | "PUT" | "DELETE") {
+            "write"
+        } else {
+            "other"
+        }
+    }
+
     /// Attempts to delete a sandbox pass document (used to assert live-pass deletes fail 403).
     pub async fn try_delete_pass(fs: &Firestore, pass_id: &str) -> Result<(), Error> {
         fs.delete(&format!("{PASSES_COLLECTION}/{pass_id}"), None)
@@ -2827,6 +2935,49 @@ mod tests {
         let mut non_str = legacy;
         non_str.fields.insert("kind".to_string(), json!(7));
         assert!(decode_message(&non_str).is_err());
+    }
+
+    #[test]
+    fn is_proven_empty_channel_only_skips_exact_integer_zero() {
+        let doc_with = |file_count: Option<Value>| {
+            let mut fields = Map::new();
+            if let Some(val) = file_count {
+                fields.insert("fileCount".to_string(), val);
+            }
+            Document {
+                name: "projects/p/databases/(default)/documents/channels/c".to_string(),
+                path: "channels/c".to_string(),
+                fields,
+                create_time: None,
+                update_time: None,
+            }
+        };
+        assert!(is_proven_empty_channel(&doc_with(Some(json!(0)))));
+        for non_empty_or_unknown in [
+            None,
+            Some(Value::Null),
+            Some(json!(0.0)),
+            Some(json!(-0.0)),
+            Some(json!(0.5)),
+            Some(json!(-0.5)),
+            Some(json!("0")),
+            Some(json!(" 0 ")),
+            Some(json!(false)),
+            Some(json!(true)),
+            Some(json!(-1)),
+            Some(json!(1)),
+            Some(json!(100)),
+            Some(json!(i64::MIN)),
+            Some(json!(i64::MAX)),
+            Some(json!(u64::MAX)),
+            Some(json!([])),
+            Some(json!({})),
+        ] {
+            assert!(
+                !is_proven_empty_channel(&doc_with(non_empty_or_unknown.clone())),
+                "must not treat {non_empty_or_unknown:?} as proven empty"
+            );
+        }
     }
 
     #[test]

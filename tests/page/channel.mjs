@@ -6,7 +6,11 @@ const test = group("channel", {
   covers: ["src", "design", "web", "tests/page/channel.mjs"],
   tab: true,
   each: true,
-  open: () => {},
+  // Reader tabs skip Playwright's default viewport (connectOverCDP with noDefaults),
+  // so set the harness desktop size explicitly before each part (phones override per test).
+  open: async (page) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+  },
   why: "Blazer UI, live wait loop, privacy headers, and sanitized Markdown run only in a browser",
 });
 

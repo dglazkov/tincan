@@ -218,12 +218,27 @@ pre {
 }
 
 #whats-new {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--blazer-space-1);
   font: inherit;
   color: var(--blazer-color-accent-ink);
   background: none;
   border: 0;
   padding: 0;
   cursor: pointer;
+}
+
+#whats-new[hidden] {
+  display: none !important;
+}
+
+#whats-new [data-nerd-dot] {
+  position: static !important;
+  flex: none;
+  width: 6px !important;
+  height: 6px !important;
+  background-color: var(--blazer-color-accent) !important;
 }
 
 #whats-new:hover {

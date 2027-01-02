@@ -140,3 +140,11 @@ baseline = "probe/speed.json"
 firestore = "firestore.rules"
 storage = "storage.rules"
 sandbox = true
+
+[[intuition]]
+name = "cleanup-cost"
+run = "node probe/cleanup-cost.mjs --json"
+when = ["daily", "push"]
+baseline = "probe/cleanup-cost.json"
+covers = ["probe/cleanup-cost.mjs", "probe/cleanup-cost.json", "src/store.rs", "src/channel.rs", "src/files.rs", "src/uploads/mod.rs", "src/main.rs", "firestore.rules", "storage.rules", "Cargo.toml", "Cargo.lock"]
+limit = "3m"

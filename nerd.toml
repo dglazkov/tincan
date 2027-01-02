@@ -80,14 +80,53 @@ limit = "2m"
 [[test]]
 name = "cargo"
 run = "cargo test"
-covers = ["Cargo.toml", "Cargo.lock", "src/**", "design/**", "web/**", "tests/*.rs", "products.json", "usage.json", "releases/**", "firestore.rules", "storage.rules"]
+covers = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "src/**",
+  "design/**",
+  "web/**",
+  "tests/*.rs",
+  "products.json",
+  "usage.json",
+  "releases/**",
+  "firestore.rules",
+  "storage.rules",
+  "crux/*/Cargo.toml",
+  "crux/*/src/**",
+  "!crux/*/src/tests/**",
+  "!crux/*/src/tests.rs",
+  "crux/*/nerd-*.js",
+  "crux/blazer/blazer.js",
+]
 tools = ["cargo --version"]
 limit = "10m"
 
 [[test]]
 name = "page"
 run = "sh crux/chrome/ready.sh && crux/chrome/node_modules/.bin/tsx tests/run.mjs page"
-covers = ["Cargo.toml", "Cargo.lock", "src/**", "design/**", "web/**", "products.json", "usage.json", "releases/**", "firestore.rules", "storage.rules", "tests/page/**", "tests/run.mjs", "crux/chrome/**", "crux/store-web/rules-test.mjs"]
+covers = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "src/**",
+  "design/**",
+  "web/**",
+  "products.json",
+  "usage.json",
+  "releases/**",
+  "firestore.rules",
+  "storage.rules",
+  "tests/page/**",
+  "tests/run.mjs",
+  "crux/chrome/**",
+  "crux/store-web/rules-test.mjs",
+  "crux/*/Cargo.toml",
+  "crux/*/src/**",
+  "!crux/*/src/tests/**",
+  "!crux/*/src/tests.rs",
+  "crux/*/nerd-*.js",
+  "crux/blazer/blazer.js",
+]
 tools = ["cargo --version", "node --version"]
 limit = "10m"
 

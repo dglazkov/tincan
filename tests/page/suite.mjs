@@ -50,4 +50,19 @@ async function serve() {
   }
 }
 
-export default { chrome: { reader: true }, serve, open: (page, base) => page.goto(base) };
+// Every group starts the app server against firestore-emulator, so these build inputs apply to all of them.
+const shared = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "firestore.rules",
+  "storage.rules",
+  "crux/store-web/rules-test.mjs",
+  "crux/*/Cargo.toml",
+  "crux/*/src/**",
+  "!crux/*/src/tests/**",
+  "!crux/*/src/tests.rs",
+  "crux/*/nerd-*.js",
+  "crux/blazer/blazer.js",
+];
+
+export default { chrome: { reader: true }, shared, serve, open: (page, base) => page.goto(base) };

@@ -25,12 +25,16 @@ use crate::uploads::{Uploads, CHANNEL_BLOB_PREFIX};
 const HTML: &str = "text/html; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 const JS: &str = "text/javascript; charset=utf-8";
+const SVG: &str = "image/svg+xml";
+const ICO: &str = "image/x-icon";
 
 const STATIC_ASSETS: &[(&str, &str, &str)] = &[
     ("/values.css", CSS, "design/values.css"),
     ("/app.css", CSS, "web/app.css"),
     ("/blazer.js", JS, "crux/blazer/blazer.js"),
     ("/channel.js", JS, "web/channel.js"),
+    ("/favicon.svg", SVG, "web/favicon.svg"),
+    ("/favicon.ico", ICO, "web/favicon.ico"),
 ];
 
 /// Reads static browser assets from disk under `root`, reporting every missing or unreadable file.

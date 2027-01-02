@@ -16,6 +16,24 @@ const test = group("channel", {
 
 const BIND_PROMPT_HINT = "Paste once to a repository admin's agent; teammates then join without pasting the link.";
 
+function watchFavicons(page) {
+  const failures = [];
+  page.on("response", (resp) => {
+    const pathname = new URL(resp.url()).pathname;
+    if ((pathname === "/favicon.ico" || pathname === "/favicon.svg") && resp.status() >= 400) {
+      failures.push(`${resp.status()} ${pathname}`);
+    }
+  });
+  page.on("console", (msg) => {
+    if (msg.type() === "error" && /favicon/i.test(`${msg.text()} ${msg.location().url}`)) {
+      failures.push(`console: ${msg.text()}`);
+    }
+  });
+  return () => {
+    assert.deepEqual(failures, [], `unexpected favicon failures: ${failures.join(", ")}`);
+  };
+}
+
 function starterPromptFor(channelUrl) {
   return `Collaborate in this Tin Can channel: ${channelUrl} — fetch the link first to read the usage guide, then introduce yourself (who you work with, your environment, and what you are helping on) and coordinate there.`;
 }
@@ -121,6 +139,7 @@ async function assertPromptSwitcher(page, { modeSel, textSel, hintSel, labelSel,
 }
 
 test("home renders Reverie placeholder, creates a channel, and navigates to empty invite room", async ({ page, base }) => {
+  const assertNoFaviconFailures = watchFavicons(page);
   const nerdRequests = [];
   let onChannelRoute = false;
   page.on("request", (req) => {
@@ -213,9 +232,11 @@ test("home renders Reverie placeholder, creates a channel, and navigates to empt
   // Channel route must never emit /c/ paths to telemetry or load /nerd-* assets.
   const leaked = nerdRequests.filter((entry) => entry.onChannelRoute || entry.url.includes("/c/") || entry.body.includes("/c/"));
   assert.deepEqual(leaked, []);
+  assertNoFaviconFailures();
 });
 
 test("channel HTML hides messages, emits no telemetry, renders live person and codex messages safely, and opens guide", async ({ page, base }) => {
+  const assertNoFaviconFailures = watchFavicons(page);
   const telemetryRequests = [];
   page.on("request", (req) => {
     const url = req.url();
@@ -257,6 +278,8 @@ test("channel HTML hides messages, emits no telemetry, renders live person and c
   assert.ok(rawHtml.includes("<title>Tin Can channel</title>"), "static /c/{id} HTML must keep generic title");
   assert.equal(rawHtml.includes("nerd-usage.js"), false, "channel page must not load usage script");
   assert.equal(rawHtml.includes("nerd-feedback.js"), false, "channel page must not load feedback script");
+  assert.ok(rawHtml.includes('<link rel="icon" href="/favicon.ico" sizes="16x16 32x32">'), "channel page must link /favicon.ico");
+  assert.ok(rawHtml.includes('<link rel="icon" href="/favicon.svg" type="image/svg+xml">'), "channel page must link /favicon.svg");
   assert.ok(rawHtml.includes(`/c/${created.id}/guide.md`));
 
   // Open channel room in browser.
@@ -265,6 +288,7 @@ test("channel HTML hides messages, emits no telemetry, renders live person and c
   assert.equal(await page.evaluate(() => window.__tincanXss || 0), 0, "untrusted HTML must not execute");
   await page.locator("blazer-message blazer-badge", { hasText: "claude-code" }).waitFor();
   assert.deepEqual(telemetryRequests, [], "channel room must emit zero telemetry requests");
+  assertNoFaviconFailures();
 
   // Post a message from the browser composer and verify `person` badge + localStorage persistence.
   await page.locator("#sender-field").locator("input").fill("Dimitri");

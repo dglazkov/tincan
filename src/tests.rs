@@ -6207,19 +6207,28 @@ async fn static_assets_load_from_disk_with_exact_headers_and_compression() {
     let client = reqwest::Client::new();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
 
-    for (route, expected_type, rel_path) in [
-        ("/values.css", "text/css; charset=utf-8", "design/values.css"),
-        ("/app.css", "text/css; charset=utf-8", "web/app.css"),
+    for (route, expected_type, rel_path, compressible) in [
+        (
+            "/values.css",
+            "text/css; charset=utf-8",
+            "design/values.css",
+            true,
+        ),
+        ("/app.css", "text/css; charset=utf-8", "web/app.css", true),
         (
             "/blazer.js",
             "text/javascript; charset=utf-8",
             "crux/blazer/blazer.js",
+            true,
         ),
         (
             "/channel.js",
             "text/javascript; charset=utf-8",
             "web/channel.js",
+            true,
         ),
+        ("/favicon.svg", "image/svg+xml", "web/favicon.svg", true),
+        ("/favicon.ico", "image/x-icon", "web/favicon.ico", false),
     ] {
         let disk = std::fs::read(root.join(rel_path)).expect("read asset from disk");
         let url = format!("{}{route}", srv.base);
@@ -6233,11 +6242,37 @@ async fn static_assets_load_from_disk_with_exact_headers_and_compression() {
             raw.headers().get("cache-control").unwrap(),
             "public, max-age=300"
         );
-        assert_eq!(raw.headers().get("vary").unwrap(), "Accept-Encoding");
+        if compressible {
+            assert_eq!(raw.headers().get("vary").unwrap(), "Accept-Encoding");
+        } else {
+            assert!(raw.headers().get("vary").is_none(), "{route} vary");
+            assert_eq!(raw.headers().get("accept-ranges").unwrap(), "bytes");
+        }
         assert!(raw.headers().get("content-encoding").is_none());
         assert!(raw.headers().get("x-tincan-script-version").is_some());
         let raw_etag = raw.headers().get("etag").unwrap().to_str().unwrap().to_string();
         assert_eq!(raw.bytes().await.unwrap().as_ref(), disk.as_slice());
+
+        if !compressible {
+            let br = client
+                .get(&url)
+                .header("accept-encoding", "br")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(br.status(), 200, "{route} br stays identity");
+            assert!(br.headers().get("content-encoding").is_none());
+            assert_eq!(br.bytes().await.unwrap().as_ref(), disk.as_slice());
+
+            let reval = client
+                .get(&url)
+                .header("if-none-match", &raw_etag)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reval.status(), 304, "{route} 304");
+            continue;
+        }
 
         // Brotli response decompresses to disk bytes and supports 304 ETag revalidation.
         let br = client
@@ -6300,13 +6335,37 @@ fn static_assets_fail_loudly_when_missing_on_disk() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 
-    // Missing all four assets reports every missing path.
+    // All three HTML shells link both favicon formats.
+    for (name, html) in [
+        ("home", crate::guides::home_html()),
+        (
+            "channel",
+            crate::guides::channel_placeholder_html("test-channel-id"),
+        ),
+        (
+            "error",
+            crate::guides::error_html(404, "Page not found", "Missing."),
+        ),
+    ] {
+        assert!(
+            html.contains(r#"<link rel="icon" href="/favicon.ico" sizes="16x16 32x32">"#),
+            "{name} missing favicon.ico link"
+        );
+        assert!(
+            html.contains(r#"<link rel="icon" href="/favicon.svg" type="image/svg+xml">"#),
+            "{name} missing favicon.svg link"
+        );
+    }
+
+    // Missing all six assets reports every missing path.
     let err = crate::load_static_assets(&tmp).expect_err("empty dir must fail");
     for rel in [
         "design/values.css",
         "web/app.css",
         "crux/blazer/blazer.js",
         "web/channel.js",
+        "web/favicon.svg",
+        "web/favicon.ico",
     ] {
         assert!(err.contains(rel), "error missing {rel}: {err}");
     }
@@ -6317,6 +6376,8 @@ fn static_assets_fail_loudly_when_missing_on_disk() {
         "design/values.css",
         "web/app.css",
         "crux/blazer/blazer.js",
+        "web/favicon.svg",
+        "web/favicon.ico",
     ] {
         let dest = tmp.join(rel);
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
@@ -6327,7 +6388,13 @@ fn static_assets_fail_loudly_when_missing_on_disk() {
         Err(err) => err,
     };
     assert!(partial_err.contains("web/channel.js"), "{partial_err}");
-    for present in ["design/values.css", "web/app.css", "crux/blazer/blazer.js"] {
+    for present in [
+        "design/values.css",
+        "web/app.css",
+        "crux/blazer/blazer.js",
+        "web/favicon.svg",
+        "web/favicon.ico",
+    ] {
         assert!(
             !partial_err.contains(present),
             "unexpected {present} in {partial_err}"

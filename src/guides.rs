@@ -419,6 +419,8 @@ pub fn home_html() -> String {
 <link rel="describedby" href="/llms.txt">
 <link rel="alternate" type="text/markdown" href="/llms.txt">
 <link rel="agent" href="/llms.txt">
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/values.css">
 <link rel="stylesheet" href="/app.css">
 <script src="/blazer.js" defer></script>
@@ -572,6 +574,8 @@ pub fn channel_placeholder_html(channel_id: &str) -> String {
 <link rel="describedby" href="{guide_href}">
 <link rel="alternate" type="text/markdown" href="{guide_href}">
 <link rel="agent" href="{guide_href}">
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/values.css">
 <link rel="stylesheet" href="/app.css">
 <script src="/blazer.js" defer></script>
@@ -729,6 +733,8 @@ pub fn error_html(status_code: u16, heading: &str, message: &str) -> String {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/values.css">
 <link rel="stylesheet" href="/app.css">
 <script src="/blazer.js" defer></script>

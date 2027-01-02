@@ -297,19 +297,20 @@ impl Store {
         Ok((pass, expires_at))
     }
 
-    pub async fn sweep_expired(
-        &self,
-        now: SystemTime,
-        limit: usize,
-    ) -> Result<SweepReport, StoreError> {
-        sweep_expired(&self.firestore, now, limit).await
-    }
-
+    #[cfg(test)]
     pub async fn list_live_blob_hashes(
         &self,
         now: SystemTime,
     ) -> Result<HashSet<String>, StoreError> {
         list_live_blob_hashes(&self.firestore, now).await
+    }
+
+    pub async fn sweep_expired_and_live_blob_hashes(
+        &self,
+        now: SystemTime,
+        limit: usize,
+    ) -> Result<SweepOutcome, StoreError> {
+        sweep_expired_and_live_blob_hashes(&self.firestore, now, limit).await
     }
 
     pub fn sandbox_router_from_env(
@@ -546,13 +547,21 @@ pub struct ReapOutcome {
     pub timed_out: Vec<MessageRecord>,
 }
 
-/// Summary returned by [`sweep_expired`].
+/// Summary of expired records deleted during a sweep.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SweepReport {
     pub channels_deleted: usize,
     pub messages_deleted: usize,
     pub files_deleted: usize,
     pub passes_deleted: usize,
+}
+
+/// Result returned by [`sweep_expired_and_live_blob_hashes`]: counts of deleted expired records
+/// and every live `sha256` hash gathered in a single pass over `channels` and `sandbox_passes`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepOutcome {
+    pub report: SweepReport,
+    pub live_hashes: HashSet<String>,
 }
 
 /// Opens a `server`-identity [`Firestore`] client from `FIRESTORE_EMULATOR_HOST` or
@@ -1959,16 +1968,56 @@ pub async fn get_files_map(
 }
 
 /// Sweeps expired channels (with their messages and file records) and expired sandbox passes
+/// using `now` while collecting every live `sha256` hash referenced by remaining
+/// `channels/{channel}/files/*` documents and unexpired `sandbox_passes/*` documents in a single
+/// scan of each collection.
+///
+/// Removes at most `limit` channels and `limit` passes per call. Expired channels beyond `limit`
+/// remain in Firestore, so their `files` subcollections are still scanned for live hashes. Fails
+/// loudly rather than returning a partial hash set if pagination loops unexpectedly so orphan
+/// pruning never deletes live blobs.
+pub async fn sweep_expired_and_live_blob_hashes(
+    firestore: &Firestore,
+    now: SystemTime,
+    limit: usize,
+) -> Result<SweepOutcome, StoreError> {
+    let cap = limit.max(1);
+    let mut live_hashes = HashSet::new();
+    let expired_channels =
+        scan_channels_for_sweep(firestore, now, Some(cap), true, &mut live_hashes).await?;
+    let expired_passes =
+        scan_passes_for_sweep(firestore, now, Some(cap), true, &mut live_hashes).await?;
+    let (channels_deleted, messages_deleted, files_deleted) =
+        delete_expired_channels(firestore, &expired_channels).await?;
+    let passes_deleted = delete_expired_passes(firestore, &expired_passes).await?;
+    Ok(SweepOutcome {
+        report: SweepReport {
+            channels_deleted,
+            messages_deleted,
+            files_deleted,
+            passes_deleted,
+        },
+        live_hashes,
+    })
+}
+
+/// Sweeps expired channels (with their messages and file records) and expired sandbox passes
 /// using `now`, removing at most `limit` channels and `limit` passes per call.
+#[cfg(test)]
 pub async fn sweep_expired(
     firestore: &Firestore,
     now: SystemTime,
     limit: usize,
 ) -> Result<SweepReport, StoreError> {
     let cap = limit.max(1);
+    let mut unused = HashSet::new();
+    let expired_channels =
+        scan_channels_for_sweep(firestore, now, Some(cap), false, &mut unused).await?;
+    let expired_passes =
+        scan_passes_for_sweep(firestore, now, Some(cap), false, &mut unused).await?;
     let (channels_deleted, messages_deleted, files_deleted) =
-        sweep_expired_channels(firestore, now, cap).await?;
-    let passes_deleted = sweep_expired_passes(firestore, now, cap).await?;
+        delete_expired_channels(firestore, &expired_channels).await?;
+    let passes_deleted = delete_expired_passes(firestore, &expired_passes).await?;
     Ok(SweepReport {
         channels_deleted,
         messages_deleted,
@@ -1978,15 +2027,28 @@ pub async fn sweep_expired(
 }
 
 // arch: reads channel at channels/{channel}
-// arch: writes channel at channels/{channel}
-async fn sweep_expired_channels(
+async fn scan_channels_for_sweep(
     firestore: &Firestore,
     now: SystemTime,
-    limit: usize,
-) -> Result<(usize, usize, usize), StoreError> {
+    sweep_limit: Option<usize>,
+    collect_live: bool,
+    live: &mut HashSet<String>,
+) -> Result<Vec<String>, StoreError> {
     let mut expired_ids = Vec::new();
+    let mut expired_seen = HashSet::new();
     let mut page_token: Option<String> = None;
-    for _ in 0..MAX_SWEEP_SCAN_PAGES {
+    let mut seen_ch_tokens = HashSet::new();
+    let mut pages_scanned = 0usize;
+    let mask = if collect_live {
+        vec!["expiresAt".to_string(), "fileCount".to_string()]
+    } else {
+        vec!["expiresAt".to_string()]
+    };
+
+    loop {
+        if !collect_live && pages_scanned >= MAX_SWEEP_SCAN_PAGES {
+            break;
+        }
         let page = firestore
             .list_raw(
                 CHANNELS_COLLECTION,
@@ -1994,47 +2056,76 @@ async fn sweep_expired_channels(
                     page_size: Some(SWEEP_PAGE_SIZE),
                     page_token: page_token.clone(),
                     order_by: None,
-                    mask: Some(vec!["expiresAt".to_string()]),
+                    mask: Some(mask.clone()),
                 },
             )
             .await?;
-        for doc in page.docs {
-            let expires_at = doc
-                .fields
-                .get("expiresAt")
-                .and_then(Value::as_str)
-                .and_then(parse_rfc3339_system_time);
-            match expires_at {
-                Some(exp) if exp <= now => {
-                    expired_ids.push(doc.id().to_string());
-                    if expired_ids.len() >= limit {
-                        break;
+        let scan_expiry = sweep_limit.is_some() && pages_scanned < MAX_SWEEP_SCAN_PAGES;
+        pages_scanned += 1;
+
+        for ch_doc in page.docs {
+            let mut scheduled_delete = expired_seen.contains(ch_doc.id());
+            if let Some(limit) = sweep_limit {
+                if !scheduled_delete && scan_expiry && expired_ids.len() < limit {
+                    let expires_at = ch_doc
+                        .fields
+                        .get("expiresAt")
+                        .and_then(Value::as_str)
+                        .and_then(parse_rfc3339_system_time);
+                    match expires_at {
+                        Some(exp) if exp <= now => {
+                            let id = ch_doc.id().to_string();
+                            expired_seen.insert(id.clone());
+                            expired_ids.push(id);
+                            scheduled_delete = true;
+                        }
+                        Some(_) => {}
+                        None => {
+                            telemetry::error(&StoreError::Unreached(format!(
+                                "sweep skipped channel {} with missing or invalid expiresAt",
+                                ch_doc.id()
+                            )));
+                        }
                     }
                 }
-                Some(_) => {}
-                None => {
-                    telemetry::error(&StoreError::Unreached(format!(
-                        "sweep skipped channel {} with missing or invalid expiresAt",
-                        doc.id()
-                    )));
-                }
+            }
+
+            if collect_live && !scheduled_delete && !is_proven_empty_channel(&ch_doc) {
+                collect_channel_file_hashes(firestore, ch_doc.id(), live).await?;
             }
         }
-        if expired_ids.len() >= limit {
+
+        if !collect_live && sweep_limit.is_some_and(|limit| expired_ids.len() >= limit) {
             break;
         }
-        page_token = page.next_page_token;
-        if page_token.is_none() {
-            break;
+        match page.next_page_token {
+            Some(next) if seen_ch_tokens.insert(next.clone()) => {
+                page_token = Some(next);
+            }
+            Some(_) if collect_live => {
+                return Err(StoreError::Unreached(
+                    "repeated pagination token while scanning channels".to_string(),
+                ));
+            }
+            Some(_) => break,
+            None => break,
         }
     }
 
+    Ok(expired_ids)
+}
+
+// arch: writes channel at channels/{channel}
+async fn delete_expired_channels(
+    firestore: &Firestore,
+    expired_ids: &[String],
+) -> Result<(usize, usize, usize), StoreError> {
     let mut channels_deleted = 0usize;
     let mut messages_deleted = 0usize;
     let mut files_deleted = 0usize;
     for id in expired_ids {
-        messages_deleted += delete_channel_messages(firestore, &id).await?;
-        files_deleted += delete_channel_files(firestore, &id).await?;
+        messages_deleted += delete_channel_messages(firestore, id).await?;
+        files_deleted += delete_channel_files(firestore, id).await?;
         let path = format!("{CHANNELS_COLLECTION}/{id}");
         match firestore.delete(&path, None).await {
             Ok(()) => channels_deleted += 1,
@@ -2134,114 +2225,29 @@ fn is_proven_empty_channel(doc: &Document) -> bool {
     matches!(doc.fields.get("fileCount").and_then(Value::as_i64), Some(0))
 }
 
-/// Lists every live `sha256` hash referenced by either any remaining `channels/{channel}/files/*`
-/// document OR any unexpired `sandbox_passes/*` document. Skips the `files` subcollection list
-/// only for channels explicitly proven empty (`fileCount == 0`); fails loudly rather than
-/// returning a partial set if pagination loops unexpectedly so orphan pruning never deletes live
-/// blobs.
-// arch: reads channel at channels/{channel}
 // arch: reads channel-file at channels/{channel}/files/{file}
-// arch: reads sandbox-pass at sandbox_passes/{pass}
-pub async fn list_live_blob_hashes(
+async fn collect_channel_file_hashes(
     firestore: &Firestore,
-    now: SystemTime,
-) -> Result<HashSet<String>, StoreError> {
-    let mut live = HashSet::new();
-
-    let mut ch_token: Option<String> = None;
-    let mut seen_ch_tokens = HashSet::new();
+    channel_id: &str,
+    live: &mut HashSet<String>,
+) -> Result<(), StoreError> {
+    let files_col = format!("{CHANNELS_COLLECTION}/{channel_id}/{FILES_SUBCOLLECTION}");
+    let mut file_token: Option<String> = None;
+    let mut seen_file_tokens = HashSet::new();
     loop {
-        let page = firestore
+        let file_page = firestore
             .list_raw(
-                CHANNELS_COLLECTION,
+                &files_col,
                 ListOptions {
                     page_size: Some(SWEEP_PAGE_SIZE),
-                    page_token: ch_token.clone(),
+                    page_token: file_token.clone(),
                     order_by: None,
-                    mask: Some(vec!["expiresAt".to_string(), "fileCount".to_string()]),
+                    mask: Some(vec!["sha256".to_string()]),
                 },
             )
             .await?;
-        for ch_doc in page.docs {
-            if is_proven_empty_channel(&ch_doc) {
-                continue;
-            }
-            let files_col = format!("{CHANNELS_COLLECTION}/{}/{FILES_SUBCOLLECTION}", ch_doc.id());
-            let mut file_token: Option<String> = None;
-            let mut seen_file_tokens = HashSet::new();
-            loop {
-                let file_page = firestore
-                    .list_raw(
-                        &files_col,
-                        ListOptions {
-                            page_size: Some(SWEEP_PAGE_SIZE),
-                            page_token: file_token.clone(),
-                            order_by: None,
-                            mask: Some(vec!["sha256".to_string()]),
-                        },
-                    )
-                    .await?;
-                for file_doc in file_page.docs {
-                    if let Some(sha) = file_doc
-                        .fields
-                        .get("sha256")
-                        .and_then(Value::as_str)
-                        .filter(|s| is_valid_sha256(s))
-                    {
-                        live.insert(sha.to_string());
-                    }
-                }
-                match file_page.next_page_token {
-                    Some(next) if seen_file_tokens.insert(next.clone()) => {
-                        file_token = Some(next);
-                    }
-                    Some(_) => {
-                        return Err(StoreError::Unreached(format!(
-                            "repeated pagination token while scanning {files_col}"
-                        )));
-                    }
-                    None => break,
-                }
-            }
-        }
-        match page.next_page_token {
-            Some(next) if seen_ch_tokens.insert(next.clone()) => {
-                ch_token = Some(next);
-            }
-            Some(_) => {
-                return Err(StoreError::Unreached(
-                    "repeated pagination token while scanning channels".to_string(),
-                ));
-            }
-            None => break,
-        }
-    }
-
-    let mut pass_token: Option<String> = None;
-    let mut seen_pass_tokens = HashSet::new();
-    loop {
-        let page = firestore
-            .list_raw(
-                PASSES_COLLECTION,
-                ListOptions {
-                    page_size: Some(SWEEP_PAGE_SIZE),
-                    page_token: pass_token.clone(),
-                    order_by: None,
-                    mask: Some(vec!["sha256".to_string(), "expiresAt".to_string()]),
-                },
-            )
-            .await?;
-        for doc in page.docs {
-            let expired = doc
-                .fields
-                .get("expiresAt")
-                .and_then(Value::as_str)
-                .and_then(parse_rfc3339_system_time)
-                .is_some_and(|exp| exp <= now);
-            if expired {
-                continue;
-            }
-            if let Some(sha) = doc
+        for file_doc in file_page.docs {
+            if let Some(sha) = file_doc
                 .fields
                 .get("sha256")
                 .and_then(Value::as_str)
@@ -2250,32 +2256,60 @@ pub async fn list_live_blob_hashes(
                 live.insert(sha.to_string());
             }
         }
-        match page.next_page_token {
-            Some(next) if seen_pass_tokens.insert(next.clone()) => {
-                pass_token = Some(next);
+        match file_page.next_page_token {
+            Some(next) if seen_file_tokens.insert(next.clone()) => {
+                file_token = Some(next);
             }
             Some(_) => {
-                return Err(StoreError::Unreached(
-                    "repeated pagination token while scanning sandbox_passes".to_string(),
-                ));
+                return Err(StoreError::Unreached(format!(
+                    "repeated pagination token while scanning {files_col}"
+                )));
             }
             None => break,
         }
     }
+    Ok(())
+}
 
+/// Lists every live `sha256` hash referenced by either any remaining `channels/{channel}/files/*`
+/// document OR any unexpired `sandbox_passes/*` document. Skips the `files` subcollection list
+/// only for channels explicitly proven empty (`fileCount == 0`); fails loudly rather than
+/// returning a partial set if pagination loops unexpectedly so orphan pruning never deletes live
+/// blobs.
+#[cfg(test)]
+pub async fn list_live_blob_hashes(
+    firestore: &Firestore,
+    now: SystemTime,
+) -> Result<HashSet<String>, StoreError> {
+    let mut live = HashSet::new();
+    let _ = scan_channels_for_sweep(firestore, now, None, true, &mut live).await?;
+    let _ = scan_passes_for_sweep(firestore, now, None, true, &mut live).await?;
     Ok(live)
 }
 
 // arch: reads sandbox-pass at sandbox_passes/{pass}
-// arch: writes sandbox-pass at sandbox_passes/{pass}
-async fn sweep_expired_passes(
+async fn scan_passes_for_sweep(
     firestore: &Firestore,
     now: SystemTime,
-    limit: usize,
-) -> Result<usize, StoreError> {
+    sweep_limit: Option<usize>,
+    collect_live: bool,
+    live: &mut HashSet<String>,
+) -> Result<Vec<String>, StoreError> {
     let mut expired_ids = Vec::new();
+    let mut expired_seen = HashSet::new();
     let mut page_token: Option<String> = None;
-    for _ in 0..MAX_SWEEP_SCAN_PAGES {
+    let mut seen_pass_tokens = HashSet::new();
+    let mut pages_scanned = 0usize;
+    let mask = if collect_live {
+        vec!["sha256".to_string(), "expiresAt".to_string()]
+    } else {
+        vec!["expiresAt".to_string()]
+    };
+
+    loop {
+        if !collect_live && pages_scanned >= MAX_SWEEP_SCAN_PAGES {
+            break;
+        }
         let page = firestore
             .list_raw(
                 PASSES_COLLECTION,
@@ -2283,41 +2317,77 @@ async fn sweep_expired_passes(
                     page_size: Some(SWEEP_PAGE_SIZE),
                     page_token: page_token.clone(),
                     order_by: None,
-                    mask: Some(vec!["expiresAt".to_string()]),
+                    mask: Some(mask.clone()),
                 },
             )
             .await?;
+        let scan_expiry = sweep_limit.is_some() && pages_scanned < MAX_SWEEP_SCAN_PAGES;
+        pages_scanned += 1;
+
         for doc in page.docs {
             let expires_at = doc
                 .fields
                 .get("expiresAt")
                 .and_then(Value::as_str)
                 .and_then(parse_rfc3339_system_time);
-            match expires_at {
-                Some(exp) if exp <= now => {
-                    expired_ids.push(doc.id().to_string());
-                    if expired_ids.len() >= limit {
-                        break;
+            let expired = expires_at.is_some_and(|exp| exp <= now);
+
+            if let Some(limit) = sweep_limit {
+                if !expired_seen.contains(doc.id()) && scan_expiry && expired_ids.len() < limit {
+                    match expires_at {
+                        Some(exp) if exp <= now => {
+                            let id = doc.id().to_string();
+                            expired_seen.insert(id.clone());
+                            expired_ids.push(id);
+                        }
+                        Some(_) => {}
+                        None => {
+                            telemetry::error(&StoreError::Unreached(format!(
+                                "sweep skipped sandbox pass {} with missing or invalid expiresAt",
+                                doc.id()
+                            )));
+                        }
                     }
                 }
-                Some(_) => {}
-                None => {
-                    telemetry::error(&StoreError::Unreached(format!(
-                        "sweep skipped sandbox pass {} with missing or invalid expiresAt",
-                        doc.id()
-                    )));
+            }
+
+            if collect_live && !expired {
+                if let Some(sha) = doc
+                    .fields
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .filter(|s| is_valid_sha256(s))
+                {
+                    live.insert(sha.to_string());
                 }
             }
         }
-        if expired_ids.len() >= limit {
+
+        if !collect_live && sweep_limit.is_some_and(|limit| expired_ids.len() >= limit) {
             break;
         }
-        page_token = page.next_page_token;
-        if page_token.is_none() {
-            break;
+        match page.next_page_token {
+            Some(next) if seen_pass_tokens.insert(next.clone()) => {
+                page_token = Some(next);
+            }
+            Some(_) if collect_live => {
+                return Err(StoreError::Unreached(
+                    "repeated pagination token while scanning sandbox_passes".to_string(),
+                ));
+            }
+            Some(_) => break,
+            None => break,
         }
     }
 
+    Ok(expired_ids)
+}
+
+// arch: writes sandbox-pass at sandbox_passes/{pass}
+async fn delete_expired_passes(
+    firestore: &Firestore,
+    expired_ids: &[String],
+) -> Result<usize, StoreError> {
     let mut deleted = 0usize;
     for id in expired_ids {
         let path = format!("{PASSES_COLLECTION}/{id}");

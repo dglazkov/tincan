@@ -283,10 +283,10 @@ async fn cleanup_skips_only_proven_empty_rooms_and_preserves_counts_under_rules(
         tokio::task::yield_now().await;
     }
     let first = proxy.snapshot();
-    assert_eq!(first.room_lists, 2, "{:?}", first.paths);
-    assert_eq!(first.preview_lists, 2, "{:?}", first.paths);
+    assert_eq!(first.room_lists, 1, "{:?}", first.paths);
+    assert_eq!(first.preview_lists, 1, "{:?}", first.paths);
     assert_eq!(first.file_lists, 1, "{:?}", first.paths);
-    assert_eq!(first.total_lists(), 5, "{:?}", first.paths);
+    assert_eq!(first.total_lists(), 3, "{:?}", first.paths);
     assert_eq!(first.db_writes, 0, "{:?}", first.paths);
     assert_eq!(first.storage_lists, 1, "{:?}", first.paths);
 
@@ -302,8 +302,19 @@ async fn cleanup_skips_only_proven_empty_rooms_and_preserves_counts_under_rules(
     assert_eq!(second.total_lists(), 0, "{:?}", second.paths);
     assert_eq!(second.db_writes, 0, "{:?}", second.paths);
 
-    let live = proxied_store.list_live_blob_hashes(real_now).await.unwrap();
-    assert!(live.contains(&blob.sha256));
+    proxy.reset();
+    let outcome = proxied_store
+        .sweep_expired_and_live_blob_hashes(real_now, 50)
+        .await
+        .unwrap();
+    let direct = proxy.snapshot();
+    assert_eq!(direct.room_lists, 1, "{:?}", direct.paths);
+    assert_eq!(direct.preview_lists, 1, "{:?}", direct.paths);
+    assert_eq!(direct.file_lists, 1, "{:?}", direct.paths);
+    assert_eq!(direct.total_lists(), 3, "{:?}", direct.paths);
+    assert_eq!(direct.db_writes, 0, "{:?}", direct.paths);
+    assert_eq!(outcome.report, crate::store::SweepReport::default());
+    assert!(outcome.live_hashes.contains(&blob.sha256));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -411,10 +422,17 @@ async fn cleanup_scans_unknown_invalid_and_negative_file_counts_safely() {
 
     let proxied_store = proxy.proxied_store();
     proxy.reset();
-    let live = proxied_store.list_live_blob_hashes(real_now).await.unwrap();
+    let outcome = proxied_store
+        .sweep_expired_and_live_blob_hashes(real_now, 50)
+        .await
+        .unwrap();
+    let live = outcome.live_hashes;
     let snap = proxy.snapshot();
+    assert_eq!(snap.room_lists, 1, "{:?}", snap.paths);
+    assert_eq!(snap.preview_lists, 1, "{:?}", snap.paths);
     assert_eq!(snap.file_lists, cases.len(), "{:?}", snap.paths);
     assert_eq!(snap.db_writes, 0, "{:?}", snap.paths);
+    assert_eq!(outcome.report, crate::store::SweepReport::default());
     for (prefix, sha) in &expected_shas {
         assert!(live.contains(sha), "missing sha for {prefix}");
     }
@@ -545,18 +563,369 @@ async fn cleanup_paginates_rooms_files_and_live_previews_while_skipping_empty_ro
 
     let proxied_store = proxy.proxied_store();
     proxy.reset();
-    let live = proxied_store.list_live_blob_hashes(real_now).await.unwrap();
+    let outcome = proxied_store
+        .sweep_expired_and_live_blob_hashes(real_now, 1)
+        .await
+        .unwrap();
+    let live = outcome.live_hashes;
     let snap = proxy.snapshot();
 
     assert_eq!(snap.room_lists, 3, "{:?}", snap.paths);
     assert_eq!(snap.preview_lists, 2, "{:?}", snap.paths);
-    // 2 pages for paged_files_ch + 1 for unknown_p1_ch + 1 for page3_file_ch = 4 (all 202 empty rooms skipped).
+    // 2 pages for paged_files_ch + 1 for unknown_p1_ch + 1 for page2_file_ch = 4 (all 202 empty rooms skipped).
     assert_eq!(snap.file_lists, 4, "{:?}", snap.paths);
-    assert_eq!(snap.db_writes, 0, "{:?}", snap.paths);
+    assert_eq!(snap.db_writes, 1, "{:?}", snap.paths);
+    assert_eq!(outcome.report.channels_deleted, 0);
+    assert_eq!(outcome.report.passes_deleted, 1);
     for sha in &expected_live {
         assert!(live.contains(sha), "missing live sha {sha}");
     }
     assert!(!live.contains(&expired_pass_sha));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleanup_single_pass_keeps_expired_refs_beyond_limit_and_missing_expiry() {
+    let emu = EmulatorGuard::start("tincan-cargo-cleanup-limit");
+    let proxy = CountingProxy::start(&emu.host, &emu.project).await;
+    let owner = test_support::owner_firestore(&emu.host, &emu.project);
+    let uploads = Uploads::from_storage(test_support::owner_storage(&emu.host, &emu.project));
+    let real_now = SystemTime::now();
+    let past_exp = real_now - Duration::from_secs(120);
+    let future_exp = real_now + Duration::from_secs(3600);
+    let created_rfc = crate::store::rfc3339_from_system_time(past_exp);
+
+    // 3 expired channels with limit=1: ex0 deleted; ex1 and ex2 remain so their hashes must stay live.
+    let ex0 = channel_id_with("ex", 0);
+    let ex1 = channel_id_with("ex", 1);
+    let ex2 = channel_id_with("ex", 2);
+    let blob_ex0 = uploads
+        .upload_channel_blob(b"deleted expired channel blob", "text/plain")
+        .await
+        .unwrap();
+    let blob_ex1 = uploads
+        .upload_channel_blob(b"retained over-limit expired channel blob", "text/plain")
+        .await
+        .unwrap();
+    let sha_ex2 = sha256_hex(b"retained over-limit unknown fileCount expired channel");
+
+    test_support::seed_channel_with_expiry(&owner, &ex0, "Expired 0", past_exp).await;
+    test_support::set_channel_file_count(&owner, &ex0, 1).await;
+    test_support::seed_file(
+        &owner,
+        &ex0,
+        "f_ex0",
+        &blob_ex0.sha256,
+        "ex0.txt",
+        "text/plain",
+        28,
+        past_exp,
+    )
+    .await;
+
+    test_support::seed_channel_with_expiry(&owner, &ex1, "Expired 1", past_exp).await;
+    test_support::set_channel_file_count(&owner, &ex1, 1).await;
+    test_support::seed_file(
+        &owner,
+        &ex1,
+        "f_ex1",
+        &blob_ex1.sha256,
+        "ex1.txt",
+        "text/plain",
+        42,
+        past_exp,
+    )
+    .await;
+
+    test_support::seed_raw_channel(
+        &emu.host,
+        &emu.project,
+        &ex2,
+        json!({
+            "topic": { "stringValue": "Expired 2 unknown fileCount" },
+            "expiresAt": { "timestampValue": crate::store::rfc3339_from_system_time(past_exp) }
+        }),
+    )
+    .await;
+    test_support::seed_raw_file(
+        &emu.host,
+        &emu.project,
+        &ex2,
+        "f_ex2",
+        json!({
+            "sha256": { "stringValue": sha_ex2 },
+            "filename": { "stringValue": "ex2.txt" },
+            "contentType": { "stringValue": "text/plain" },
+            "size": { "integerValue": "12" },
+            "sender": { "stringValue": "Codex" },
+            "agent": { "stringValue": "codex" },
+            "createdAt": { "timestampValue": created_rfc }
+        }),
+    )
+    .await;
+
+    // Channel missing expiresAt must stay intact and its file hash must stay live.
+    let missing_exp_ch = channel_id_with("mx", 0);
+    let sha_missing_exp = sha256_hex(b"missing-expiry-channel");
+    test_support::seed_raw_channel(
+        &emu.host,
+        &emu.project,
+        &missing_exp_ch,
+        json!({
+            "topic": { "stringValue": "Missing expiresAt" },
+            "fileCount": { "integerValue": "1" }
+        }),
+    )
+    .await;
+    test_support::seed_file(
+        &owner,
+        &missing_exp_ch,
+        "f_mx",
+        &sha_missing_exp,
+        "mx.txt",
+        "text/plain",
+        10,
+        past_exp,
+    )
+    .await;
+
+    // Live channel with 1 file + live proven-empty channel.
+    let live_ch = channel_id_with("lv", 0);
+    let sha_live = sha256_hex(b"live-channel-file");
+    test_support::seed_channel_with_expiry(&owner, &live_ch, "Live room", future_exp).await;
+    test_support::set_channel_file_count(&owner, &live_ch, 1).await;
+    test_support::seed_file(
+        &owner,
+        &live_ch,
+        "f_lv",
+        &sha_live,
+        "lv.txt",
+        "text/plain",
+        10,
+        real_now,
+    )
+    .await;
+    let empty_ch = channel_id_with("le", 0);
+    test_support::seed_channel_with_expiry(&owner, &empty_ch, "Live empty", future_exp).await;
+
+    // 3 expired sandbox passes (limit=1 deletes 1, excludes all expired pass hashes) + 1 live + 1 missing expiresAt.
+    let mut expired_pass_shas = Vec::new();
+    for i in 0..3 {
+        let pass_id = channel_id_with("px", i);
+        let sha = sha256_hex(format!("expired-pass-{i}").as_bytes());
+        test_support::seed_pass_with_expiry(&owner, &pass_id, &sha, past_exp).await;
+        expired_pass_shas.push(sha);
+    }
+    let live_pass_id = channel_id_with("pl", 0);
+    let sha_live_pass = sha256_hex(b"live-pass-file");
+    test_support::seed_pass_with_expiry(&owner, &live_pass_id, &sha_live_pass, future_exp).await;
+
+    let missing_pass_id = channel_id_with("pm", 0);
+    let sha_missing_pass = sha256_hex(b"missing-expiry-pass");
+    let pass_url = format!(
+        "http://{}{}/sandbox_passes/{missing_pass_id}",
+        emu.host,
+        test_support::doc_prefix(&emu.project)
+    );
+    let pass_resp = reqwest::Client::new()
+        .patch(pass_url)
+        .bearer_auth("owner")
+        .header("content-type", "application/json")
+        .body(json!({ "fields": { "sha256": { "stringValue": sha_missing_pass } } }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert!(pass_resp.status().is_success());
+
+    let proxied_store = proxy.proxied_store();
+    proxy.reset();
+    let outcome = proxied_store
+        .sweep_expired_and_live_blob_hashes(real_now, 1)
+        .await
+        .unwrap();
+    let snap = proxy.snapshot();
+
+    assert_eq!(snap.room_lists, 1, "{:?}", snap.paths);
+    assert_eq!(snap.preview_lists, 1, "{:?}", snap.paths);
+    // 4 live-scan file lists (ex1, ex2, missing_exp_ch, live_ch) + 1 delete file list (ex0); empty rooms skipped.
+    assert_eq!(snap.file_lists, 5, "{:?}", snap.paths);
+    assert_eq!(outcome.report.channels_deleted, 1);
+    assert_eq!(outcome.report.files_deleted, 1);
+    assert_eq!(outcome.report.passes_deleted, 1);
+
+    assert!(!outcome.live_hashes.contains(&blob_ex0.sha256));
+    assert!(outcome.live_hashes.contains(&blob_ex1.sha256));
+    assert!(outcome.live_hashes.contains(&sha_ex2));
+    assert!(outcome.live_hashes.contains(&sha_missing_exp));
+    assert!(outcome.live_hashes.contains(&sha_live));
+    assert!(outcome.live_hashes.contains(&sha_live_pass));
+    assert!(outcome.live_hashes.contains(&sha_missing_pass));
+    for sha in &expired_pass_shas {
+        assert!(!outcome.live_hashes.contains(sha), "expired pass sha leaked: {sha}");
+    }
+
+    assert!(crate::store::get_channel(&owner, &ex0).await.unwrap().is_none());
+    assert!(crate::store::get_channel(&owner, &ex1).await.unwrap().is_some());
+    assert!(crate::store::get_channel(&owner, &ex2).await.unwrap().is_some());
+    assert!(
+        matches!(
+            crate::store::get_channel(&owner, &missing_exp_ch).await,
+            Err(crate::store::StoreError::Unreached(ref msg)) if msg.contains("missing valid expiresAt")
+        ),
+        "channel missing expiresAt must remain in store"
+    );
+    assert!(crate::store::get_file(&owner, &missing_exp_ch, "f_mx")
+        .await
+        .unwrap()
+        .is_some());
+    assert!(crate::store::get_sandbox_pass(&owner, &live_pass_id).await.unwrap().is_some());
+    assert!(crate::store::get_sandbox_pass(&owner, &missing_pass_id).await.unwrap().is_some());
+
+    // Pruning past grace deletes ex0's blob while keeping ex1's blob alive.
+    let prune = uploads
+        .prune_unreferenced_at(
+            &outcome.live_hashes,
+            crate::uploads::BLOB_PRUNE_GRACE_SECS,
+            real_now + Duration::from_secs(crate::uploads::BLOB_PRUNE_GRACE_SECS + 60),
+        )
+        .await
+        .unwrap();
+    assert!(prune
+        .deleted
+        .contains(&format!("{CHANNEL_BLOB_PREFIX}/{}", blob_ex0.sha256)));
+    assert!(uploads
+        .download_channel_blob(&blob_ex0.sha256)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(uploads
+        .download_channel_blob(&blob_ex1.sha256)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Second sweep deletes ex1 and one more expired pass while retaining ex2's hash.
+    let outcome2 = proxied_store
+        .sweep_expired_and_live_blob_hashes(real_now, 1)
+        .await
+        .unwrap();
+    assert_eq!(outcome2.report.channels_deleted, 1);
+    assert_eq!(outcome2.report.files_deleted, 1);
+    assert_eq!(outcome2.report.passes_deleted, 1);
+    assert!(!outcome2.live_hashes.contains(&blob_ex1.sha256));
+    assert!(outcome2.live_hashes.contains(&sha_ex2));
+    assert!(crate::store::get_channel(&owner, &ex1).await.unwrap().is_none());
+    assert!(crate::store::get_channel(&owner, &ex2).await.unwrap().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleanup_single_pass_rejects_repeated_pagination_tokens_before_deleting() {
+    for loop_target in ["channels", "files", "sandbox_passes"] {
+        let project = "tincan-loop-test";
+        let doc_prefix = test_support::doc_prefix(project);
+        let deletes = Arc::new(Mutex::new(0usize));
+        let deletes_cb = deletes.clone();
+        let target = loop_target.to_string();
+
+        let router = Router::new().fallback(move |req: Request<Body>| {
+            let doc_prefix = doc_prefix.clone();
+            let deletes = deletes_cb.clone();
+            let target = target.clone();
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                if method == axum::http::Method::DELETE || method == axum::http::Method::POST {
+                    *deletes.lock().unwrap() += 1;
+                    return axum::response::Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap();
+                }
+                let rel = path.strip_prefix(&format!("{doc_prefix}/")).unwrap_or("");
+                let past = "2020-01-01T00:00:00Z";
+                let future = "2030-01-01T00:00:00Z";
+                let sha = "a".repeat(64);
+                let body = if rel == "channels" {
+                    let mut docs = vec![json!({
+                        "name": format!("projects/{project}/databases/(default)/documents/channels/{}", channel_id_with("ex", 0)),
+                        "fields": {
+                            "expiresAt": { "timestampValue": past },
+                            "fileCount": { "integerValue": "0" }
+                        }
+                    })];
+                    if target == "files" {
+                        docs.push(json!({
+                            "name": format!("projects/{project}/databases/(default)/documents/channels/{}", channel_id_with("fi", 0)),
+                            "fields": {
+                                "expiresAt": { "timestampValue": future },
+                                "fileCount": { "integerValue": "1" }
+                            }
+                        }));
+                    }
+                    if target == "channels" {
+                        json!({ "documents": docs, "nextPageToken": "tok-loop" })
+                    } else {
+                        json!({ "documents": docs })
+                    }
+                } else if rel.ends_with("/files") && target == "files" {
+                    json!({
+                        "documents": [{
+                            "name": format!("projects/{project}/databases/(default)/documents/{rel}/f_1"),
+                            "fields": { "sha256": { "stringValue": sha } }
+                        }],
+                        "nextPageToken": "tok-file"
+                    })
+                } else if rel == "sandbox_passes" {
+                    let base = json!({
+                        "documents": [{
+                            "name": format!("projects/{project}/databases/(default)/documents/sandbox_passes/{}", channel_id_with("px", 0)),
+                            "fields": {
+                                "expiresAt": { "timestampValue": past },
+                                "sha256": { "stringValue": sha }
+                            }
+                        }]
+                    });
+                    if target == "sandbox_passes" {
+                        json!({
+                            "documents": base["documents"],
+                            "nextPageToken": "tok-pass"
+                        })
+                    } else {
+                        base
+                    }
+                } else {
+                    json!({ "documents": [] })
+                };
+                axum::response::Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap()
+            }
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let task = tokio::spawn(async move {
+            let _ = server::serve_on(listener, router).await;
+        });
+
+        let store = Store::from_firestore(test_support::server_firestore(&host, project));
+        let err = store
+            .sweep_expired_and_live_blob_hashes(SystemTime::now(), 50)
+            .await
+            .expect_err("repeated token must fail loudly");
+        assert!(
+            err.to_string().contains("repeated pagination token"),
+            "{loop_target}: unexpected error {err}"
+        );
+        assert_eq!(
+            *deletes.lock().unwrap(),
+            0,
+            "{loop_target}: must perform zero deletes when scan fails"
+        );
+        task.abort();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -613,7 +982,8 @@ async fn cleanup_handles_concurrent_uploads_live_previews_and_grace_period() {
     proxy.reset();
     let (hit, release) = proxy.pause_next_channels_list();
     let scan_store = proxied_store.clone();
-    let scan_task = tokio::spawn(async move { scan_store.list_live_blob_hashes(real_now).await });
+    let scan_task =
+        tokio::spawn(async move { scan_store.sweep_expired_and_live_blob_hashes(real_now, 50).await });
 
     hit.notified().await;
     let race_payload = b"uploaded while cleanup held stale empty snapshot";
@@ -630,7 +1000,7 @@ async fn cleanup_handles_concurrent_uploads_live_previews_and_grace_period() {
     let race_file_id = up_json["id"].as_str().unwrap().to_string();
 
     release.notify_one();
-    let stale_live = scan_task.await.unwrap().unwrap();
+    let stale_live = scan_task.await.unwrap().unwrap().live_hashes;
     // Stale snapshot skipped race_ch (read as fileCount=0 before upload committed), kept live preview.
     assert!(!stale_live.contains(&race_sha));
     assert!(stale_live.contains(&preview_blob.sha256));
@@ -650,7 +1020,11 @@ async fn cleanup_handles_concurrent_uploads_live_previews_and_grace_period() {
 
     // Next cleanup sees fileCount=1, lists race_ch, keeps race_sha + preview_blob past grace, deletes orphan.
     proxy.reset();
-    let next_live = proxied_store.list_live_blob_hashes(real_now).await.unwrap();
+    let next_live = proxied_store
+        .sweep_expired_and_live_blob_hashes(real_now, 50)
+        .await
+        .unwrap()
+        .live_hashes;
     let snap = proxy.snapshot();
     assert_eq!(snap.file_lists, 1, "{:?}", snap.paths);
     assert!(next_live.contains(&race_sha));
@@ -692,6 +1066,69 @@ async fn cleanup_handles_concurrent_uploads_live_previews_and_grace_period() {
         .unwrap();
     assert_eq!(dl.status(), 200);
     assert_eq!(dl.bytes().await.unwrap().as_ref(), race_payload);
+
+    // 1b. Expired channel refreshed concurrently between scan and delete fails loudly under
+    // firestore.rules and leaves both the channel and its blob intact (no prune).
+    let refresh_ch = channel_id_with("rf", 0);
+    let refresh_blob = uploads
+        .upload_channel_blob(b"refreshed concurrently during sweep", "text/plain")
+        .await
+        .unwrap();
+    test_support::seed_channel_with_expiry(
+        &owner,
+        &refresh_ch,
+        "Refreshed mid-sweep",
+        real_now - Duration::from_secs(60),
+    )
+    .await;
+    test_support::set_channel_file_count(&owner, &refresh_ch, 1).await;
+    test_support::seed_file(
+        &owner,
+        &refresh_ch,
+        "f_rf",
+        &refresh_blob.sha256,
+        "rf.txt",
+        "text/plain",
+        35,
+        real_now - Duration::from_secs(60),
+    )
+    .await;
+
+    proxy.reset();
+    let (rf_hit, rf_release) = proxy.pause_next_channels_list();
+    let rf_store = proxied_store.clone();
+    let rf_task = tokio::spawn(async move {
+        rf_store
+            .sweep_expired_and_live_blob_hashes(real_now, 50)
+            .await
+    });
+    rf_hit.notified().await;
+    test_support::seed_channel_with_expiry(&owner, &refresh_ch, "Refreshed mid-sweep", future_exp)
+        .await;
+    test_support::set_channel_file_count(&owner, &refresh_ch, 1).await;
+    rf_release.notify_one();
+
+    let rf_err = rf_task
+        .await
+        .unwrap()
+        .expect_err("deleting a concurrently refreshed channel must fail under rules");
+    assert!(
+        rf_err.to_string().contains("403"),
+        "expected 403 deleting refreshed channel, got {rf_err}"
+    );
+    assert!(crate::store::get_channel(&owner, &refresh_ch)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(crate::store::get_file(&owner, &refresh_ch, "f_rf")
+        .await
+        .unwrap()
+        .is_some());
+    assert!(uploads
+        .download_channel_blob(&refresh_blob.sha256)
+        .await
+        .unwrap()
+        .is_some());
 
     // 2. Unpaused concurrent uploads across multiple empty rooms alongside sweep_once().
     let mut rooms = Vec::new();

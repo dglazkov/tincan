@@ -121,23 +121,21 @@ impl AppState {
         self.create_limiter.evict_idle(inst);
         self.post_limiter.evict_idle(inst);
         self.upload_limiter.evict_idle(inst);
-        let report = match self.store.sweep_expired(now, DEFAULT_SWEEP_LIMIT).await {
-            Ok(report) => report,
+        let outcome = match self
+            .store
+            .sweep_expired_and_live_blob_hashes(now, DEFAULT_SWEEP_LIMIT)
+            .await
+        {
+            Ok(outcome) => outcome,
             Err(err) => {
                 telemetry::error(&err);
                 return;
             }
         };
-        let live_hashes = match self.store.list_live_blob_hashes(now).await {
-            Ok(hashes) => hashes,
-            Err(err) => {
-                telemetry::error(&err);
-                return;
-            }
-        };
+        let report = outcome.report;
         let blobs_deleted = match self
             .uploads
-            .prune_unreferenced_at(&live_hashes, BLOB_PRUNE_GRACE_SECS, now)
+            .prune_unreferenced_at(&outcome.live_hashes, BLOB_PRUNE_GRACE_SECS, now)
             .await
         {
             Ok(prune) => prune.deleted.len(),

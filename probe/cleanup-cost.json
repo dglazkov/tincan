@@ -20,15 +20,15 @@
   {
    "name": "list_requests",
    "unit": "lists",
-   "value": 5,
+   "value": 3,
    "spread": [
-    5,
-    5
+    3,
+    3
    ],
    "better": "lower",
    "baseline": {
-    "value": 5,
-    "worst": 5
+    "value": 3,
+    "worst": 3
    },
    "ideal": 3,
    "noise": 0
@@ -36,15 +36,15 @@
   {
    "name": "room_lists",
    "unit": "lists",
-   "value": 2,
+   "value": 1,
    "spread": [
-    2,
-    2
+    1,
+    1
    ],
    "better": "lower",
    "baseline": {
-    "value": 2,
-    "worst": 2
+    "value": 1,
+    "worst": 1
    },
    "ideal": 1,
    "noise": 0
@@ -52,15 +52,15 @@
   {
    "name": "preview_lists",
    "unit": "lists",
-   "value": 2,
+   "value": 1,
    "spread": [
-    2,
-    2
+    1,
+    1
    ],
    "better": "lower",
    "baseline": {
-    "value": 2,
-    "worst": 2
+    "value": 1,
+    "worst": 1
    },
    "ideal": 1,
    "noise": 0
@@ -68,15 +68,15 @@
   {
    "name": "cleanup_reads",
    "unit": "reads",
-   "value": 27,
+   "value": 14,
    "spread": [
-    27,
-    27
+    14,
+    14
    ],
    "better": "lower",
    "baseline": {
-    "value": 27,
-    "worst": 27
+    "value": 14,
+    "worst": 14
    },
    "ideal": 14,
    "noise": 0

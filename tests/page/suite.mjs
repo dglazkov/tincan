@@ -50,7 +50,8 @@ async function serve() {
   }
 }
 
-// Every group starts the app server against firestore-emulator, so these build inputs apply to all of them.
+// Every group starts the app server against firestore-emulator, loads the three shared HTML shells
+// (values.css, app.css, blazer.js), and runs through the server's core modules and middleware.
 const shared = [
   "Cargo.toml",
   "Cargo.lock",
@@ -63,6 +64,45 @@ const shared = [
   "!crux/*/src/tests.rs",
   "crux/*/nerd-*.js",
   "crux/blazer/blazer.js",
+  "src/main.rs",
+  "src/channel.rs",
+  "src/errors.rs",
+  "src/guides.rs",
+  "src/script.rs",
+  "src/store.rs",
+  "src/uploads/mod.rs",
+  "design/values.css",
+  "web/app.css",
 ];
 
-export default { chrome: { reader: true }, shared, serve, open: (page, base) => page.goto(base) };
+// Fails before Chrome starts if any file below is unclaimed or not shared and over 75% of parts
+// (17 of 23): web/channel.js is the single module loaded by all 17 /c/{id} parts (73.9%), and
+// tests/page/channel.mjs holds 12 of 23 parts (52.2%); home, releases, usage, and missing channel
+// stay off web/channel.js.
+const granular = {
+  files: [
+    "Cargo.toml",
+    "Cargo.lock",
+    "src/**",
+    "!src/tests/**",
+    "design/values.css",
+    "web/**",
+    "products.json",
+    "usage.json",
+    "releases/**",
+    "firestore.rules",
+    "storage.rules",
+    "tests/page/**",
+    "tests/run.mjs",
+    "crux/store-web/rules-test.mjs",
+    "crux/*/Cargo.toml",
+    "crux/*/src/**",
+    "!crux/*/src/tests/**",
+    "!crux/*/src/tests.rs",
+    "crux/*/nerd-*.js",
+    "crux/blazer/blazer.js",
+  ],
+  most: 0.75,
+};
+
+export default { chrome: { reader: true }, shared, granular, serve, open: (page, base) => page.goto(base) };

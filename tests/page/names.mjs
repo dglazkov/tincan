@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { group } from "../../crux/chrome/harness.ts";
 
 const test = group("names", {
-  covers: ["src", "design", "web", "tests/page/names.mjs"],
+  covers: ["web/channel.js", "src/files.rs"],
   each: true,
   open: () => {},
   why: "Browser fetch rejects non-Latin-1 headers before sending and sends Latin-1 bytes that fail UTF-8 decoding",

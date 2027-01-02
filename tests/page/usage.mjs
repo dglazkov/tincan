@@ -8,7 +8,7 @@ const LIST = JSON.parse(readFileSync(new URL("../../usage.json", import.meta.url
 
 // A tab each, as only a tab can be hidden, which is when a page posts the last it counted. The part opens the page itself,
 // once it is heard.
-const test = group("usage", { covers: ["src", "usage.json"], tab: true, each: true, open: () => {}, why: "a probe is counted by the page's script alone" });
+const test = group("usage", { covers: ["usage.json", "products.json"], tab: true, each: true, open: () => {}, why: "a probe is counted by the page's script alone" });
 
 test("each probe of usage.json goes off", async ({ page, base }) => {
   const usage = await heard(page, LIST);

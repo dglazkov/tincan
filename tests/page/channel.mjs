@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { group } from "../../crux/chrome/harness.ts";
 
 const test = group("channel", {
-  covers: ["src", "design", "web", "tests/page/channel.mjs"],
+  covers: ["web/channel.js"],
   tab: true,
   each: true,
   // Reader tabs skip Playwright's default viewport (connectOverCDP with noDefaults),
@@ -138,7 +138,9 @@ async function assertPromptSwitcher(page, { modeSel, textSel, hintSel, labelSel,
   assert.equal((await copyBtn.innerText()).trim(), "Copy starter prompt");
 }
 
-test("home renders Reverie placeholder, creates a channel, and navigates to empty invite room", async ({ page, base }) => {
+test("home renders Reverie placeholder, creates a channel, and navigates to empty invite room", {
+  covers: ["web/channel.js", "web/favicon.ico", "web/favicon.svg"],
+}, async ({ page, base }) => {
   const assertNoFaviconFailures = watchFavicons(page);
   const nerdRequests = [];
   let onChannelRoute = false;
@@ -235,7 +237,9 @@ test("home renders Reverie placeholder, creates a channel, and navigates to empt
   assertNoFaviconFailures();
 });
 
-test("channel HTML hides messages, emits no telemetry, renders live person and codex messages safely, and opens guide", async ({ page, base }) => {
+test("channel HTML hides messages, emits no telemetry, renders live person and codex messages safely, and opens guide", {
+  covers: ["web/channel.js", "web/favicon.ico", "web/favicon.svg"],
+}, async ({ page, base }) => {
   const assertNoFaviconFailures = watchFavicons(page);
   const telemetryRequests = [];
   page.on("request", (req) => {
@@ -451,6 +455,7 @@ test("attachment cards render Preview, Open, and Download controls and invoke pr
 });
 
 test("missing channel renders Blazer banner with Create a channel link", {
+  covers: [],
   reports: [/status of 404 \(Not Found\)/],
 }, async ({ page, base }) => {
   const resp = await page.goto(new URL(`/c/${"z".repeat(22)}`, base).href);

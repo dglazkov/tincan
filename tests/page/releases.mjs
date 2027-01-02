@@ -9,7 +9,7 @@ const { id, name, log } = read("products.json").products.find((product) => produ
 
 // Each part opens the page itself, once what the server answers is settled.
 const test = group("releases", {
-  covers: ["src", "design", "web", "products.json", "releases"],
+  covers: ["products.json", "releases"],
   each: true,
   open: () => {},
   why: "the part's script shows the button, once the page has loaded",

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { group } from "../../crux/chrome/harness.ts";
 
 const test = group("home", {
-  covers: ["src", "web", "tests/page/home.mjs"],
+  covers: ["web/favicon.ico", "web/favicon.svg"],
   // Navigate inside the test after attaching favicon response/console listeners.
   open: async () => {},
   why: "a page's errors and favicon loads show only as it runs",

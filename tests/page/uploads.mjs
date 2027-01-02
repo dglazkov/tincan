@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { group } from "../../crux/chrome/harness.ts";
 
 const test = group("uploads", {
-  covers: ["src", "design", "web", "tests/page/uploads.mjs"],
+  covers: ["web/channel.js", "src/files.rs"],
   each: true,
   context: { hasTouch: true, isMobile: true },
   open: () => {},

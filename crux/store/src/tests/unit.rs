@@ -97,6 +97,41 @@ fn firestore_value_roundtrips_primitives_arrays_and_maps() {
 }
 
 #[test]
+fn firestore_double_value_decodes_whole_numbers_as_floats_and_keeps_special_strings() {
+    for (raw, expected) in [
+        (r#"{"doubleValue":0}"#, 0.0_f64),
+        (r#"{"doubleValue":5}"#, 5.0_f64),
+        (r#"{"doubleValue":-5}"#, -5.0_f64),
+        (r#"{"doubleValue":-0.0}"#, -0.0_f64),
+        (r#"{"doubleValue":1.5}"#, 1.5_f64),
+    ] {
+        let input: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let decoded = from_firestore_value(&input);
+        assert!(decoded.is_f64(), "{raw} decoded as {decoded:?}");
+        assert_eq!(decoded.as_i64(), None, "{raw} decoded as {decoded:?}");
+        assert_eq!(decoded.as_u64(), None, "{raw} decoded as {decoded:?}");
+        let got = decoded.as_f64().unwrap();
+        assert_eq!(got.to_bits(), expected.to_bits(), "{raw}");
+
+        let roundtripped = to_firestore_value(&decoded);
+        let rt_double = roundtripped
+            .get("doubleValue")
+            .unwrap_or_else(|| panic!("{raw} round-tripped to {roundtripped}"));
+        assert!(rt_double.is_f64(), "{raw} round-tripped to {roundtripped}");
+        assert_eq!(
+            rt_double.as_f64().unwrap().to_bits(),
+            expected.to_bits(),
+            "{raw}"
+        );
+    }
+
+    for special in ["NaN", "Infinity", "-Infinity"] {
+        let input = json!({ "doubleValue": special });
+        assert_eq!(from_firestore_value(&input), json!(special));
+    }
+}
+
+#[test]
 fn firestore_timestamps_encode_to_the_microsecond_and_refuse_what_firestore_has_not() {
     let at = |secs, nanos| UNIX_EPOCH + Duration::new(secs, nanos);
     for (when, said) in [

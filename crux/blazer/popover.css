@@ -2,6 +2,7 @@
    non-modal phone popovers, or modal phone bottom sheet at `<= 600px` matching Blazer Select. */
 :host {
   display: contents;
+  text-align: inherit;
   --_fill: var(--blazer-popover-fill, var(--blazer-color-surface));
   --_radius: var(--blazer-popover-radius, var(--blazer-radius-float));
   --_shadow: var(--blazer-popover-shadow, var(--blazer-shadow-float));
@@ -39,6 +40,7 @@
   font-family: var(--blazer-type-family-sans);
   font-size: var(--blazer-type-size-body);
   line-height: var(--blazer-type-line-body);
+  text-align: start;
   opacity: 0;
   translate: 0 4px;
   transition:

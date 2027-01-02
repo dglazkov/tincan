@@ -1294,6 +1294,12 @@ pub fn from_firestore_value(v: &Value) -> Value {
             .as_str()
             .and_then(|s| s.parse::<i64>().ok())
             .map_or_else(|| inner.clone(), |n| json!(n)),
+        // Firestore REST can omit `.0` for whole-number doubles; keep them as JSON floats
+        // so callers do not read them as integers and round-trips stay `doubleValue`.
+        "doubleValue" => inner
+            .as_f64()
+            .and_then(serde_json::Number::from_f64)
+            .map_or_else(|| inner.clone(), Value::Number),
         "arrayValue" => Value::Array(
             inner
                 .get("values")

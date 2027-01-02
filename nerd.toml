@@ -71,7 +71,7 @@ from = "crux/blazer/blazer.js"
 dest = "/crux/blazer/blazer.js"
 
 [crux]
-commit = "9265b78db22c3031125161fa820a871cc577052f"
+commit = "c3387fd0d4944a66b4567204d5a8ec55c4333008"
 parts = ["google", "store", "server", "auth", "telemetry", "product", "widget", "probe", "chrome", "load", "usage", "releases", "store-web", "blazer"]
 
 [[test]]

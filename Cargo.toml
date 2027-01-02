@@ -56,3 +56,21 @@ releases = { path = "crux/releases" }
 opt-level = 3
 [profile.dev.package.rsa]
 opt-level = 3
+
+# Cold brotli (quality 11) and gzip (best) compression on static assets and guides takes seconds unoptimized in debug runs.
+[profile.dev.package.brotli]
+opt-level = 3
+[profile.dev.package.alloc-no-stdlib]
+opt-level = 3
+[profile.dev.package.alloc-stdlib]
+opt-level = 3
+[profile.dev.package.brotli-decompressor]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.zlib-rs]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3

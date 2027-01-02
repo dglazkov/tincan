@@ -1,6 +1,16 @@
 {
   "releases": [
     {
+      "date": "2027-01-02",
+      "also": [
+        "See each named channel's topic in your browser tab. Unnamed channels stay Tin Can channel, and link previews keep topics private.",
+        "Spot Tin Can tabs with a blue tin-can icon on the home page, channel rooms, and error pages."
+      ],
+      "fixes": [
+        "The blue dot beside **What's new** now sits cleanly next to the text instead of overlapping it."
+      ]
+    },
+    {
       "date": "2027-01-01",
       "features": [
         {

@@ -20,10 +20,10 @@ inputs = [
   "Cargo.lock",
   "products.json",
   "usage.json",
-  "design/values.css",
-  "web/**",
   "src/**",
+  "!src/tests.rs",
   "crux/**",
+  "!crux/blazer/**",
   "!crux/chrome/**",
   "!crux/probe/**",
   "!crux/store-web/**",
@@ -51,6 +51,24 @@ name = "releases"
 kind = "files"
 from = "releases"
 dest = "/releases"
+
+[[package.layer]]
+name = "design"
+kind = "files"
+from = "design/values.css"
+dest = "/design/values.css"
+
+[[package.layer]]
+name = "web"
+kind = "files"
+from = "web"
+dest = "/web"
+
+[[package.layer]]
+name = "blazer"
+kind = "files"
+from = "crux/blazer/blazer.js"
+dest = "/crux/blazer/blazer.js"
 
 [crux]
 commit = "9265b78db22c3031125161fa820a871cc577052f"

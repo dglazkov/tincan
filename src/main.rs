@@ -3,6 +3,7 @@
 //! Markdown error recovery, and crux's product kit (`widget`, `usage`, `releases`, `load`,
 //! `product`, `telemetry`). It listens on the port in `PORT`.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,10 +26,32 @@ const HTML: &str = "text/html; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 const JS: &str = "text/javascript; charset=utf-8";
 
-const VALUES_CSS: &[u8] = include_bytes!("../design/values.css");
-const APP_CSS: &[u8] = include_bytes!("../web/app.css");
-const BLAZER_JS: &[u8] = include_bytes!("../crux/blazer/blazer.js");
-const CHANNEL_JS: &[u8] = include_bytes!("../web/channel.js");
+const STATIC_ASSETS: &[(&str, &str, &str)] = &[
+    ("/values.css", CSS, "design/values.css"),
+    ("/app.css", CSS, "web/app.css"),
+    ("/blazer.js", JS, "crux/blazer/blazer.js"),
+    ("/channel.js", JS, "web/channel.js"),
+];
+
+/// Reads static browser assets from disk under `root`, reporting every missing or unreadable file.
+pub(crate) fn load_static_assets(root: &Path) -> Result<Vec<server::File>, String> {
+    let mut files = Vec::with_capacity(STATIC_ASSETS.len());
+    let mut wrong = Vec::new();
+    for &(route, content_type, rel_path) in STATIC_ASSETS {
+        let path = root.join(rel_path);
+        match std::fs::read(&path) {
+            Ok(bytes) => files.push(server::File::new(route, content_type, Bytes::from(bytes))),
+            Err(err) => wrong.push(format!("{rel_path}: {err}")),
+        }
+    }
+    if !wrong.is_empty() {
+        return Err(format!(
+            "the static web assets are missing or unreadable:\n- {}",
+            wrong.join("\n- ")
+        ));
+    }
+    Ok(files)
+}
 
 /// What the project's pages count: `crux/usage/GUIDE.md` says how to add to it. A list that is wrong stops the server as
 /// it starts, saying what is wrong.
@@ -91,22 +114,24 @@ pub(crate) fn build_router(
 
 /// Loads static kit assets and constructs the guarded telemetry router and `Site`.
 pub(crate) fn build_parts() -> Result<(Arc<product::Products>, Router, Arc<Site>, Bytes), String> {
+    build_parts_at(Path::new("."))
+}
+
+/// Loads static kit assets relative to `root` and constructs the guarded telemetry router and `Site`.
+pub(crate) fn build_parts_at(
+    root: &Path,
+) -> Result<(Arc<product::Products>, Router, Arc<Site>, Bytes), String> {
     let products = Arc::new(product::read(PRODUCTS)?);
     let usage = usage::of(USAGE, &products.ids(), {
         let p = products.clone();
         move |page| p.of(page)
     })?;
-    let releases = releases::of(REPOSITORY, PRODUCTS, "releases")
+    let releases = releases::of(REPOSITORY, PRODUCTS, root.join("releases"))
         .public(&["home"])
         .serve()?;
-    let mut files = vec![
-        widget::file(),
-        usage.file(),
-        server::File::new("/values.css", CSS, Bytes::from_static(VALUES_CSS)),
-        server::File::new("/app.css", CSS, Bytes::from_static(APP_CSS)),
-        server::File::new("/blazer.js", JS, Bytes::from_static(BLAZER_JS)),
-        server::File::new("/channel.js", JS, Bytes::from_static(CHANNEL_JS)),
-    ];
+    let static_assets = load_static_assets(root)?;
+    let mut files = vec![widget::file(), usage.file()];
+    files.extend(static_assets);
     files.extend(releases.files);
     let not_found_html = guides::error_html(
         404,

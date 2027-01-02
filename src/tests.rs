@@ -6194,3 +6194,159 @@ async fn cleanup_handles_concurrent_uploads_live_previews_and_grace_period() {
         assert!(uploads.download_channel_blob(&sha).await.unwrap().is_some());
     }
 }
+
+#[tokio::test]
+async fn static_assets_load_from_disk_with_exact_headers_and_compression() {
+    use std::io::Read;
+
+    let (_, _, site, _) = build_parts().expect("build_parts");
+    let srv = start_router(
+        server::router(site).layer(axum::middleware::from_fn(crate::script::stamp_version)),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    for (route, expected_type, rel_path) in [
+        ("/values.css", "text/css; charset=utf-8", "design/values.css"),
+        ("/app.css", "text/css; charset=utf-8", "web/app.css"),
+        (
+            "/blazer.js",
+            "text/javascript; charset=utf-8",
+            "crux/blazer/blazer.js",
+        ),
+        (
+            "/channel.js",
+            "text/javascript; charset=utf-8",
+            "web/channel.js",
+        ),
+    ] {
+        let disk = std::fs::read(root.join(rel_path)).expect("read asset from disk");
+        let url = format!("{}{route}", srv.base);
+
+        // Identity response matches disk bytes and keeps exact headers.
+        let raw = client.get(&url).send().await.unwrap();
+        assert_eq!(raw.status(), 200, "{route}");
+        assert_eq!(raw.headers().get("content-type").unwrap(), expected_type);
+        assert_eq!(raw.headers().get("x-content-type-options").unwrap(), "nosniff");
+        assert_eq!(
+            raw.headers().get("cache-control").unwrap(),
+            "public, max-age=300"
+        );
+        assert_eq!(raw.headers().get("vary").unwrap(), "Accept-Encoding");
+        assert!(raw.headers().get("content-encoding").is_none());
+        assert!(raw.headers().get("x-tincan-script-version").is_some());
+        let raw_etag = raw.headers().get("etag").unwrap().to_str().unwrap().to_string();
+        assert_eq!(raw.bytes().await.unwrap().as_ref(), disk.as_slice());
+
+        // Brotli response decompresses to disk bytes and supports 304 ETag revalidation.
+        let br = client
+            .get(&url)
+            .header("accept-encoding", "br")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(br.status(), 200, "{route} br");
+        assert_eq!(br.headers().get("content-encoding").unwrap(), "br");
+        assert_eq!(br.headers().get("vary").unwrap(), "Accept-Encoding");
+        let br_etag = br.headers().get("etag").unwrap().to_str().unwrap().to_string();
+        assert!(br_etag.ends_with("-br\""), "{route} etag {br_etag}");
+        assert_ne!(br_etag, raw_etag);
+        let br_bytes = br.bytes().await.unwrap();
+        assert!(br_bytes.len() < disk.len(), "{route} br should shrink body");
+        let mut br_out = Vec::new();
+        brotli::Decompressor::new(br_bytes.as_ref(), 4096)
+            .read_to_end(&mut br_out)
+            .unwrap();
+        assert_eq!(br_out, disk, "{route} br roundtrip");
+
+        let reval = client
+            .get(&url)
+            .header("accept-encoding", "br")
+            .header("if-none-match", &br_etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reval.status(), 304, "{route} br 304");
+
+        // Gzip response decompresses to disk bytes.
+        let gz = client
+            .get(&url)
+            .header("accept-encoding", "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gz.status(), 200, "{route} gzip");
+        assert_eq!(gz.headers().get("content-encoding").unwrap(), "gzip");
+        let gz_etag = gz.headers().get("etag").unwrap().to_str().unwrap().to_string();
+        assert!(gz_etag.ends_with("-gz\""), "{route} etag {gz_etag}");
+        let gz_bytes = gz.bytes().await.unwrap();
+        assert!(gz_bytes.len() < disk.len(), "{route} gzip should shrink body");
+        let mut gz_out = Vec::new();
+        flate2::read::GzDecoder::new(gz_bytes.as_ref())
+            .read_to_end(&mut gz_out)
+            .unwrap();
+        assert_eq!(gz_out, disk, "{route} gzip roundtrip");
+    }
+}
+
+#[test]
+fn static_assets_fail_loudly_when_missing_on_disk() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let tmp = std::env::temp_dir().join(format!(
+        "tincan-missing-assets-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Missing all four assets reports every missing path.
+    let err = crate::load_static_assets(&tmp).expect_err("empty dir must fail");
+    for rel in [
+        "design/values.css",
+        "web/app.css",
+        "crux/blazer/blazer.js",
+        "web/channel.js",
+    ] {
+        assert!(err.contains(rel), "error missing {rel}: {err}");
+    }
+
+    // Missing only web/channel.js reports only web/channel.js and fails build_parts_at loudly.
+    for rel in [
+        "releases/home.json",
+        "design/values.css",
+        "web/app.css",
+        "crux/blazer/blazer.js",
+    ] {
+        let dest = tmp.join(rel);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::copy(root.join(rel), dest).unwrap();
+    }
+    let partial_err = match crate::build_parts_at(&tmp) {
+        Ok(_) => panic!("missing channel.js must fail"),
+        Err(err) => err,
+    };
+    assert!(partial_err.contains("web/channel.js"), "{partial_err}");
+    for present in ["design/values.css", "web/app.css", "crux/blazer/blazer.js"] {
+        assert!(
+            !partial_err.contains(present),
+            "unexpected {present} in {partial_err}"
+        );
+    }
+
+    // Replacing web/channel.js on disk changes the loaded bytes, confirming no compile-time embedding.
+    let sentinel = b"// disk sentinel";
+    std::fs::write(tmp.join("web/channel.js"), sentinel).unwrap();
+    let (_, _, site, _) = crate::build_parts_at(&tmp).expect("build_parts_at with sentinel");
+    let loaded = site
+        .table()
+        .entries
+        .get("/channel.js")
+        .expect("/channel.js entry")
+        .bytes()
+        .expect("eagerly loaded bytes")
+        .clone();
+    assert_eq!(loaded.as_ref(), sentinel);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

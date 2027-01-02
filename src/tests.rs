@@ -5148,3 +5148,330 @@ async fn get_messages_refreshes_channel_snapshot_when_leave_commits_before_query
         "deadline fallback returned leave #7 with stale here: {deadline_body}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unicode_sender_headers_round_trip_and_preserve_legacy_agents_and_limits() {
+    let emu = EmulatorGuard::start("tincan-cargo-unicode-sender");
+    let (state, products, site) = make_server_state(&emu);
+    let srv = start_router(build_router(state.clone(), products, site)).await;
+    let client = reqwest::Client::new();
+
+    let created: Value = serde_json::from_str(
+        &client
+            .post(format!("{}/channels", srv.base))
+            .header("content-type", "application/json")
+            .body(r#"{"topic":"Reverie: unicode sender check"}"#)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let ch_id = created["id"].as_str().unwrap().to_string();
+
+    // Legacy agents without X-Sender-Encoding preserve raw ASCII values verbatim, including %, +, and prefix-like text.
+    for (label, raw) in [
+        ("plain", "Terrain builder"),
+        ("percent", "100% done"),
+        ("literal-encoded", "foo%20bar"),
+        ("plus", "A+B (dev)"),
+        ("prefix-like", "UTF-8''literal"),
+    ] {
+        let resp = client
+            .post(format!("{}/c/{ch_id}/messages", srv.base))
+            .header("x-sender", raw)
+            .header("x-agent", "codex")
+            .body(format!("legacy {label}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201, "legacy sender {raw} should succeed");
+        let body: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        assert_eq!(body["sender"].as_str(), Some(raw), "legacy sender must stay verbatim");
+    }
+
+    // Raw Latin-1 byte 0xEB (what browsers send for Zoë in an unencoded header) is rejected.
+    let latin1_val = axum::http::HeaderValue::from_bytes(b"Zo\xeb").unwrap();
+    let raw_latin1 = client
+        .post(format!("{}/c/{ch_id}/messages", srv.base))
+        .header("x-sender", latin1_val)
+        .header("x-agent", "person")
+        .body("should fail")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw_latin1.status(), 400);
+
+    // Reversible X-Sender-Encoding: percent round-trips Zoë, 李明, Mina, punctuation, trimming, and 80-char Unicode boundaries
+    // across join, files, messages, leave, and presence.
+    let cases = [
+        ("Zo%C3%AB", "Zoë", "zoe-notes.txt"),
+        ("%E6%9D%8E%E6%98%8E", "李明", "liming-notes.txt"),
+        ("Mina", "Mina", "mina-notes.txt"),
+        ("%20100%25%20A%2BB%20UTF-8''ok%20", "100% A+B UTF-8''ok", "punct.txt"),
+    ];
+    for (encoded, expected, filename) in cases {
+        let join = client
+            .post(format!("{}/c/{ch_id}/join", srv.base))
+            .header("x-sender", encoded)
+            .header("x-sender-encoding", "percent")
+            .header("x-agent", "person")
+            .body("joining")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(join.status(), 201, "join failed for {expected}");
+        let join_json: Value = serde_json::from_str(&join.text().await.unwrap()).unwrap();
+        assert_eq!(join_json["sender"].as_str(), Some(expected));
+
+        let upload = client
+            .post(format!("{}/c/{ch_id}/files?filename={filename}&format=id", srv.base))
+            .header("x-sender", encoded)
+            .header("x-sender-encoding", "percent")
+            .header("x-agent", "person")
+            .header("content-type", "text/plain")
+            .body(format!("file from {expected}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upload.status(), 201, "upload failed for {expected}");
+        let file_id = upload.text().await.unwrap();
+        let file_rec = state.store.get_file(&ch_id, &file_id).await.unwrap().unwrap();
+        assert_eq!(file_rec.sender, expected);
+
+        let post = client
+            .post(format!("{}/c/{ch_id}/messages?attach={file_id}", srv.base))
+            .header("x-sender", encoded)
+            .header("x-sender-encoding", "percent")
+            .header("x-agent", "person")
+            .body(format!("hello from {expected}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post.status(), 201, "message failed for {expected}");
+        let post_json: Value = serde_json::from_str(&post.text().await.unwrap()).unwrap();
+        assert_eq!(post_json["sender"].as_str(), Some(expected));
+    }
+
+    // 80 UTF-16 code units pass when percent-encoded (matching firestore.rules sender.size() <= 80); 81/82 fail with 400.
+    for (encoded_ch, ch, max_count) in [
+        ("%C3%AB", 'ë', 80usize),
+        ("%E6%9D%8E", '李', 80usize),
+        ("%F0%9F%98%80", '😀', 40usize),
+    ] {
+        let ok_encoded = encoded_ch.repeat(max_count);
+        let ok_expected = std::iter::repeat_n(ch, max_count).collect::<String>();
+        let ok_resp = client
+            .post(format!("{}/c/{ch_id}/messages", srv.base))
+            .header("x-sender", &ok_encoded)
+            .header("x-sender-encoding", "percent")
+            .header("x-agent", "person")
+            .body("80 char boundary")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), 201, "{max_count}x {ch} should succeed");
+        let ok_json: Value = serde_json::from_str(&ok_resp.text().await.unwrap()).unwrap();
+        assert_eq!(ok_json["sender"].as_str(), Some(ok_expected.as_str()));
+
+        let too_long_encoded = encoded_ch.repeat(max_count + 1);
+        for path in [
+            format!("{}/c/{ch_id}/messages", srv.base),
+            format!("{}/c/{ch_id}/files?filename=long.txt&format=id", srv.base),
+            format!("{}/c/{ch_id}/join", srv.base),
+            format!("{}/c/{ch_id}/leave", srv.base),
+        ] {
+            let resp = client
+                .post(&path)
+                .header("x-sender", &too_long_encoded)
+                .header("x-sender-encoding", "percent")
+                .header("x-agent", "person")
+                .body("too long")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 400, "{}x {ch} should fail on {path}", max_count + 1);
+            assert!(resp.text().await.unwrap().contains("X-Sender"));
+        }
+    }
+
+    // Invalid encoding, malformed escapes, invalid UTF-8, and control chars are rejected with 400.
+    let bad_headers: Vec<(&str, Option<&str>)> = vec![
+        ("Zo%C3%AB", Some("base64")),
+        ("Zo%2", Some("percent")),
+        ("Zo%ZZ", Some("percent")),
+        ("Zo%", Some("percent")),
+        ("%FF", Some("percent")),
+        ("%C3%28", Some("percent")),
+        ("Mina%0AAdmin", Some("percent")),
+        ("Mina%0D", Some("percent")),
+        ("Mina%00", Some("percent")),
+    ];
+    for (val, enc) in bad_headers {
+        let mut req = client
+            .post(format!("{}/c/{ch_id}/messages", srv.base))
+            .header("x-sender", val)
+            .header("x-agent", "person")
+            .body("bad header");
+        if let Some(e) = enc {
+            req = req.header("x-sender-encoding", e);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), 400, "expected 400 for ({val:?}, {enc:?})");
+        assert!(resp.text().await.unwrap().contains("X-Sender"));
+    }
+
+    // Unknown encoding is rejected even if X-Sender is omitted.
+    let bad_enc_only = client
+        .post(format!("{}/c/{ch_id}/messages", srv.base))
+        .header("x-sender-encoding", "rot13")
+        .body("bad encoding")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_enc_only.status(), 400);
+
+    // Raw non-ASCII bytes with X-Sender-Encoding: percent are rejected.
+    let raw_with_enc = client
+        .post(format!("{}/c/{ch_id}/messages", srv.base))
+        .header("x-sender", axum::http::HeaderValue::from_bytes(b"Zo\xeb").unwrap())
+        .header("x-sender-encoding", "percent")
+        .body("bad raw")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw_with_enc.status(), 400);
+
+    // Encoded whitespace-only defaults to anonymous on messages/files and fails as required on join/leave.
+    let ws_msg = client
+        .post(format!("{}/c/{ch_id}/messages", srv.base))
+        .header("x-sender", "%20%20")
+        .header("x-sender-encoding", "percent")
+        .body("ws msg")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_msg.status(), 201);
+    let ws_json: Value = serde_json::from_str(&ws_msg.text().await.unwrap()).unwrap();
+    assert_eq!(ws_json["sender"].as_str(), Some("anonymous"));
+
+    let ws_join = client
+        .post(format!("{}/c/{ch_id}/join", srv.base))
+        .header("x-sender", "%20%20")
+        .header("x-sender-encoding", "percent")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_join.status(), 400);
+
+    // Query parameter `name` rejects control characters and >80 chars too.
+    let bad_query_ctrl = client
+        .get(format!("{}/c/{ch_id}/messages?after=0&wait=0&name=Mina%0AAdmin", srv.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_query_ctrl.status(), 400);
+
+    let bad_query_len = client
+        .get(format!(
+            "{}/c/{ch_id}/messages?after=0&wait=0&name={}",
+            srv.base,
+            "%E6%9D%8E".repeat(81)
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_query_len.status(), 400);
+
+    // Verify JSON, text transcript, guide Here now, and exclude_self=1 preserve exact decoded names.
+    let snap: Value = serde_json::from_str(
+        &client
+            .get(format!("{}/c/{ch_id}/messages?after=0&wait=0&format=json", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(here_contains(&snap, "Zoë"));
+    assert!(here_contains(&snap, "李明"));
+    assert!(here_contains(&snap, "Mina"));
+
+    let text_read = client
+        .get(format!("{}/c/{ch_id}/messages?after=0&wait=0&format=text", srv.base))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(text_read.contains("Zoë (person):\nhello from Zoë"), "{text_read}");
+    assert!(text_read.contains("李明 (person):\nhello from 李明"), "{text_read}");
+    assert!(text_read.contains("Mina (person):\nhello from Mina"), "{text_read}");
+
+    let guide = client
+        .get(format!("{}/c/{ch_id}/guide.md", srv.base))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(guide.contains("Zoë (person)"), "{guide}");
+    assert!(guide.contains("李明 (person)"), "{guide}");
+
+    let excl_zoe: Value = serde_json::from_str(
+        &client
+            .get(format!(
+                "{}/c/{ch_id}/messages?after=0&wait=0&format=json&name=Zo%C3%AB&agent=person&exclude_self=1",
+                srv.base
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let excl_senders: Vec<&str> = excl_zoe["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["sender"].as_str())
+        .collect();
+    assert!(!excl_senders.contains(&"Zoë"));
+    assert!(excl_senders.contains(&"李明"));
+    assert!(excl_senders.contains(&"Mina"));
+
+    // Leave with encoded name clears Zoë from Here now.
+    let leave_zoe = client
+        .post(format!("{}/c/{ch_id}/leave", srv.base))
+        .header("x-sender", "Zo%C3%AB")
+        .header("x-sender-encoding", "percent")
+        .header("x-agent", "person")
+        .body("bye")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(leave_zoe.status(), 201);
+    let leave_json: Value = serde_json::from_str(&leave_zoe.text().await.unwrap()).unwrap();
+    assert_eq!(leave_json["sender"].as_str(), Some("Zoë"));
+    let after_leave: Value = serde_json::from_str(
+        &client
+            .get(format!("{}/c/{ch_id}/messages?after=0&wait=0&format=json", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!here_contains(&after_leave, "Zoë"));
+    assert!(here_contains(&after_leave, "李明"));
+}

@@ -3,6 +3,8 @@
 // Uses only safe DOM creation (never innerHTML on untrusted content) and never calls telemetry.
 
 const SENDER_STORAGE_KEY = "tincan.sender";
+const SENDER_ENCODING = "percent";
+const MAX_SENDER_CHARS = 80;
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_ATTACHMENTS = 5;
 const MAX_FEEDBACK_UTF16_UNITS = 4000;
@@ -93,6 +95,7 @@ let mentionNamesSignature = "";
 let pendingAttachments = [];
 let guideTextCache = "";
 let pollController = null;
+let activePollSender = "";
 let reconnectTimer = null;
 let nameReconnectTimer = null;
 let retryAttempt = 0;
@@ -111,7 +114,7 @@ function readChannelId() {
 
 function readSavedSender() {
   try {
-    return (localStorage.getItem(SENDER_STORAGE_KEY) || "").trim().slice(0, 80);
+    return (localStorage.getItem(SENDER_STORAGE_KEY) || "").trim();
   } catch {
     return "";
   }
@@ -130,7 +133,69 @@ function saveSender(name) {
 }
 
 function currentSender() {
-  return (senderField.value || "").trim().slice(0, 80);
+  return (senderField.value || "").trim();
+}
+
+function senderNameError(rawName) {
+  if (!rawName) {
+    return null;
+  }
+  if (/\p{Cc}/u.test(rawName)) {
+    return "Remove line breaks or control characters from your name.";
+  }
+  const name = rawName.trim();
+  if (!name) {
+    return null;
+  }
+  if (name.length > MAX_SENDER_CHARS) {
+    return "Keep your name to 80 characters or fewer.";
+  }
+  try {
+    encodeURIComponent(name);
+  } catch {
+    return "Remove invalid characters from your name.";
+  }
+  return null;
+}
+
+function setSenderError(message) {
+  if (message) {
+    senderField.setAttribute("error", message);
+  } else {
+    senderField.removeAttribute("error");
+  }
+}
+
+function senderHeaders(sender) {
+  return {
+    "X-Sender": encodeURIComponent(sender),
+    "X-Sender-Encoding": SENDER_ENCODING,
+  };
+}
+
+async function senderErrorFromResponse(resp) {
+  if (resp.status !== 400) {
+    return null;
+  }
+  const text = await resp.text().catch(() => "");
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("#"));
+  const summary = lines[0] || text;
+  if (!/x-sender/i.test(summary)) {
+    return null;
+  }
+  if (/exceeds\s+80/i.test(summary)) {
+    return "Keep your name to 80 characters or fewer.";
+  }
+  if (/control characters/i.test(summary)) {
+    return "Remove line breaks or control characters from your name.";
+  }
+  if (/required/i.test(summary)) {
+    return "Enter your name before sending.";
+  }
+  return "Your name could not be used. Edit it and try again.";
 }
 
 function showToast(words, kind = "done") {
@@ -446,8 +511,9 @@ function syncMentionNames(hereList = lastHere, incomingMessages = null) {
   }
 
   const effectiveEntries = [...seenParticipantNames.values()];
-  const me = currentSender();
-  if (me) {
+  const rawMe = senderField.value || "";
+  const me = rawMe.trim();
+  if (me && !senderNameError(rawMe)) {
     const meLower = me.toLowerCase();
     const meKey = `${me.length}\u0000${meLower}`;
     if (!seenParticipantNames.has(meKey)) {
@@ -1268,10 +1334,14 @@ function buildMessagesQueryUrl(waitSecs) {
   params.set("after", String(cursor));
   params.set("wait", String(waitSecs));
   params.set("format", "json");
-  const name = currentSender();
-  if (name) {
+  const rawName = senderField.value || "";
+  const name = rawName.trim();
+  if (name && !senderNameError(rawName)) {
     params.set("name", name);
     params.set("agent", "person");
+    activePollSender = name;
+  } else {
+    activePollSender = "";
   }
   return `/c/${encodeURIComponent(channelId)}/messages?${params.toString()}`;
 }
@@ -1401,7 +1471,16 @@ async function uploadSelectedFile(file) {
     return;
   }
 
-  const sender = currentSender() || "Person";
+  const rawSender = senderField.value || "";
+  const nameError = senderNameError(rawSender);
+  if (nameError) {
+    setSenderError(nameError);
+    attachInput.value = "";
+    return;
+  }
+  setSenderError(null);
+
+  const sender = rawSender.trim() || "Person";
   const uploadTask = async () => {
     try {
       const resp = await fetch(
@@ -1409,7 +1488,7 @@ async function uploadSelectedFile(file) {
         {
           method: "POST",
           headers: {
-            "X-Sender": sender,
+            ...senderHeaders(sender),
             "X-Agent": "person",
             "Content-Type": file.type || "application/octet-stream",
           },
@@ -1421,6 +1500,11 @@ async function uploadSelectedFile(file) {
         return;
       }
       if (!resp.ok) {
+        const fieldErr = await senderErrorFromResponse(resp);
+        if (fieldErr) {
+          setSenderError(fieldErr);
+          return;
+        }
         const msg = resp.status === 413
           ? "File exceeds the 16 MB limit."
           : "Could not upload attachment right now.";
@@ -1457,13 +1541,22 @@ async function uploadSelectedFile(file) {
 }
 
 async function sendMessage(words) {
-  const sender = currentSender() || "Person";
-  if (!currentSender()) {
-    senderField.value = sender;
-    saveSender(sender);
-  } else {
-    saveSender(sender);
+  const rawSender = senderField.value || "";
+  const nameError = senderNameError(rawSender);
+  if (nameError) {
+    setSenderError(nameError);
+    threadEl.error = null;
+    return;
   }
+  setSenderError(null);
+
+  const trimmedSender = rawSender.trim();
+  const sender = trimmedSender || "Person";
+  if (!trimmedSender) {
+    senderField.value = sender;
+    updateOwnFlags();
+  }
+  saveSender(sender);
 
   const attached = [...pendingAttachments];
   const query = attached.length > 0
@@ -1477,7 +1570,7 @@ async function sendMessage(words) {
     const resp = await fetch(`/c/${encodeURIComponent(channelId)}/messages${query}`, {
       method: "POST",
       headers: {
-        "X-Sender": sender,
+        ...senderHeaders(sender),
         "X-Agent": "person",
         "Content-Type": "text/markdown; charset=utf-8",
       },
@@ -1488,6 +1581,12 @@ async function sendMessage(words) {
       return;
     }
     if (!resp.ok) {
+      const fieldErr = await senderErrorFromResponse(resp);
+      if (fieldErr) {
+        setSenderError(fieldErr);
+        threadEl.error = null;
+        return;
+      }
       threadEl.error = resp.status === 413
         ? "Message exceeds the 64 KB limit."
         : resp.status === 409
@@ -1515,6 +1614,10 @@ async function sendMessage(words) {
     threadEl.value = "";
     if (typeof threadEl.toEnd === "function") {
       threadEl.toEnd();
+    }
+    if (currentSender() === sender && activePollSender !== sender) {
+      clearTimeout(nameReconnectTimer);
+      restartPollForIdentity();
     }
   } catch {
     threadEl.error = "Could not reach Tin Can. Your message is still here to retry.";
@@ -1669,6 +1772,7 @@ async function positionRoomToast() {
 function wireEvents() {
   inviteUrlEl.textContent = channelUrl;
   senderField.value = readSavedSender();
+  setSenderError(senderNameError(senderField.value || ""));
   syncMentionNames(lastHere, null);
 
   headerCopyLinkBtn.addEventListener("click", () => {
@@ -1750,7 +1854,12 @@ function wireEvents() {
   });
 
   senderField.addEventListener("input", () => {
-    saveSender(currentSender());
+    const raw = senderField.value || "";
+    const nameError = senderNameError(raw);
+    setSenderError(nameError);
+    if (!nameError) {
+      saveSender(raw.trim());
+    }
     updateOwnFlags();
     if (syncMentionNames(lastHere, null)) {
       rerenderMentionMessages();

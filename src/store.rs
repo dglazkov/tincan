@@ -78,7 +78,8 @@ pub const MAX_CONTENT_TYPE_CHARS: usize = 128;
 /// Maximum file attachment size in bytes (16 MiB).
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Maximum sender display name length in Unicode scalar values.
+/// Maximum sender display name length in UTF-16 code units, matching `firestore.rules`
+/// (`sender.size() <= 80`) and browser `String.length`.
 pub const MAX_SENDER_CHARS: usize = 80;
 
 /// Maximum optional note length on join/leave events in Unicode scalar values.
@@ -879,7 +880,7 @@ fn encode_members_map(members: &BTreeMap<String, ChannelMember>) -> Value {
 fn decode_member(val: &Value) -> Option<ChannelMember> {
     let obj = val.as_object()?;
     let sender = obj.get("sender")?.as_str()?.to_string();
-    if sender.is_empty() || sender.chars().count() > MAX_SENDER_CHARS {
+    if sender.is_empty() || sender.encode_utf16().count() > MAX_SENDER_CHARS {
         return None;
     }
     let agent = match obj.get("agent") {
@@ -1102,7 +1103,7 @@ pub async fn append_message(
             format!("message body exceeds {MAX_MESSAGE_BYTES} bytes"),
         ));
     }
-    if msg.sender.is_empty() || msg.sender.chars().count() > MAX_SENDER_CHARS {
+    if msg.sender.is_empty() || msg.sender.encode_utf16().count() > MAX_SENDER_CHARS {
         return Err(StoreError::Said(
             400,
             format!("sender must be 1..={MAX_SENDER_CHARS} characters"),
@@ -1241,7 +1242,7 @@ fn validate_presence_identity(
     agent: Option<&str>,
     note: &str,
 ) -> Result<(), StoreError> {
-    if sender.is_empty() || sender.chars().count() > MAX_SENDER_CHARS {
+    if sender.is_empty() || sender.encode_utf16().count() > MAX_SENDER_CHARS {
         return Err(StoreError::Said(
             400,
             format!("sender must be 1..={MAX_SENDER_CHARS} characters"),
@@ -1642,7 +1643,7 @@ pub async fn touch_member_if_stale(
     if !is_valid_channel_id(channel_id) {
         return Ok(false);
     }
-    if sender.is_empty() || sender.chars().count() > MAX_SENDER_CHARS {
+    if sender.is_empty() || sender.encode_utf16().count() > MAX_SENDER_CHARS {
         return Ok(false);
     }
     if agent.is_some_and(|slug| !is_valid_agent_slug(slug)) {
@@ -1812,7 +1813,7 @@ pub async fn record_file(
             format!("file size must be 1..={MAX_FILE_BYTES} bytes"),
         ));
     }
-    if file.sender.is_empty() || file.sender.chars().count() > MAX_SENDER_CHARS {
+    if file.sender.is_empty() || file.sender.encode_utf16().count() > MAX_SENDER_CHARS {
         return Err(StoreError::Said(
             400,
             format!("sender must be 1..={MAX_SENDER_CHARS} characters"),

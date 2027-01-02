@@ -362,6 +362,40 @@ describe("store rules", () => {
     await assertSucceeds(server.deleteDoc(`channels/${orphanChanId}/files/f_1`));
   });
 
+  it("enforces the 80-character sender limit for non-ASCII and emoji names on messages and files", async () => {
+    const server = env.custom("server", {});
+    const chanId = "u".repeat(22);
+    const chanPath = `channels/${chanId}`;
+    const digest = sha256Hex("reverie unicode test");
+    const validFile = (sender) => ({
+      sha256: digest,
+      filename: "notes.txt",
+      contentType: "text/plain",
+      size: 20,
+      sender,
+      agent: "person",
+    });
+
+    await assertSucceeds(server.setDoc(chanPath, validChannel()));
+
+    for (const [idx, ch, maxCount] of [["ë", 80], ["李", 80], ["😀", 40]].map((pair, i) => [i, pair[0], pair[1]])) {
+      const okName = ch.repeat(maxCount);
+      const tooLong = ch.repeat(maxCount + 1);
+      await assertSucceeds(
+        server.setDoc(`${chanPath}/messages/${idx + 1}`, validMessage({ cursor: idx + 1, sender: okName })),
+      );
+      await assertSucceeds(
+        server.setDoc(`${chanPath}/files/f_${idx + 1}`, validFile(okName)),
+      );
+      await assertFails(
+        server.setDoc(`${chanPath}/messages/${idx + 10}`, validMessage({ cursor: idx + 10, sender: tooLong })),
+      );
+      await assertFails(
+        server.setDoc(`${chanPath}/files/f_${idx + 10}`, validFile(tooLong)),
+      );
+    }
+  });
+
   it("enforces server-only sandbox_passes with bounded 12-hour TTL, optional metadata, and expired-only delete", async () => {
     const alice = env.google("alice", { email: "alice@example.com", emailVerified: true });
     const server = env.custom("server", {});

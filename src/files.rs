@@ -8,13 +8,12 @@ use serde::Serialize;
 
 use crate::channel::{
     call_router, client_key, header_text, json_response, load_live_channel, parse_query_pairs,
-    socket_addr_from, store_error_response, AppState, AttachmentResponse,
+    sender_header, socket_addr_from, store_error_response, AppState, AttachmentResponse,
 };
 use crate::errors::{apply_security_headers, markdown_error, request_origin};
 use crate::store::{
     is_valid_agent_slug, is_valid_channel_id, is_valid_file_id, rfc3339_from_system_time,
     FileRecord, NewFile, RecordFileOutcome, MAX_CONTENT_TYPE_CHARS, MAX_FILENAME_CHARS,
-    MAX_SENDER_CHARS,
 };
 use crate::uploads::{UploadError, MAX_UPLOAD_BYTES};
 
@@ -256,20 +255,11 @@ pub async fn upload_file_handler(
         return resp;
     }
 
-    let sender = match header_text(req.headers(), "x-sender") {
+    let sender = match sender_header(req.headers()) {
         Ok(Some(s)) => s,
         Ok(None) => "anonymous".to_string(),
         Err(msg) => return markdown_error(StatusCode::BAD_REQUEST, &msg, None, &origin, None),
     };
-    if sender.chars().count() > MAX_SENDER_CHARS {
-        return markdown_error(
-            StatusCode::BAD_REQUEST,
-            "Header `X-Sender` exceeds 80 characters.",
-            None,
-            &origin,
-            None,
-        );
-    }
 
     let agent = match header_text(req.headers(), "x-agent") {
         Ok(v) => v,

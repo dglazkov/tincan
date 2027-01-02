@@ -805,6 +805,71 @@ pub(crate) fn header_text(headers: &HeaderMap, name: &str) -> Result<Option<Stri
     }
 }
 
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_percent_utf8(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("Header `X-Sender` has invalid percent encoding.".to_string());
+            }
+            let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) else {
+                return Err("Header `X-Sender` has invalid percent encoding.".to_string());
+            };
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "Header `X-Sender` must decode to valid UTF-8.".to_string())
+}
+
+/// Parses `X-Sender`, decoding UTF-8 percent-encoding only when `X-Sender-Encoding: percent` is
+/// set so legacy agents sending raw ASCII (including `%`, `+`, or prefix-like names) stay intact.
+pub(crate) fn sender_header(headers: &HeaderMap) -> Result<Option<String>, String> {
+    let encoding = header_text(headers, "x-sender-encoding")?;
+    let percent_encoded = match encoding {
+        None => false,
+        Some(enc) if enc.eq_ignore_ascii_case("percent") => true,
+        Some(_) => {
+            return Err("Header `X-Sender-Encoding` must be `percent`.".to_string());
+        }
+    };
+    let Some(raw) = header_text(headers, "x-sender")? else {
+        return Ok(None);
+    };
+    let decoded = if percent_encoded {
+        decode_percent_utf8(&raw)?
+    } else {
+        raw
+    };
+    if decoded.chars().any(char::is_control) {
+        return Err("Header `X-Sender` must not contain control characters.".to_string());
+    }
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.encode_utf16().count() > MAX_SENDER_CHARS {
+        return Err(format!(
+            "Header `X-Sender` exceeds {MAX_SENDER_CHARS} characters."
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 pub(crate) fn socket_addr_from(req: &Request) -> Option<SocketAddr> {
     req.extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -1283,7 +1348,7 @@ async fn parse_presence_request(
     req: Request,
     origin: &str,
 ) -> Result<(String, Option<String>, String), Response<Body>> {
-    let sender = match header_text(req.headers(), "x-sender") {
+    let sender = match sender_header(req.headers()) {
         Ok(Some(s)) => s,
         Ok(None) => {
             return Err(markdown_error(
@@ -1304,15 +1369,6 @@ async fn parse_presence_request(
             ));
         }
     };
-    if sender.chars().count() > MAX_SENDER_CHARS {
-        return Err(markdown_error(
-            StatusCode::BAD_REQUEST,
-            "Header `X-Sender` exceeds 80 characters.",
-            None,
-            origin,
-            None,
-        ));
-    }
 
     let agent = match header_text(req.headers(), "x-agent") {
         Ok(v) => v,
@@ -1610,22 +1666,13 @@ pub async fn post_message_handler(
         );
     }
 
-    let sender = match header_text(req.headers(), "x-sender") {
+    let sender = match sender_header(req.headers()) {
         Ok(Some(s)) => s,
         Ok(None) => "anonymous".to_string(),
         Err(msg) => {
             return markdown_error(StatusCode::BAD_REQUEST, &msg, None, &origin, None);
         }
     };
-    if sender.chars().count() > MAX_SENDER_CHARS {
-        return markdown_error(
-            StatusCode::BAD_REQUEST,
-            "Header `X-Sender` exceeds 80 characters.",
-            None,
-            &origin,
-            None,
-        );
-    }
 
     let agent = match header_text(req.headers(), "x-agent") {
         Ok(v) => v,
@@ -1823,8 +1870,11 @@ fn parse_read_query(query: Option<&str>) -> Result<ReadQuery, String> {
                 wait_secs = parsed;
             }
             "name" => {
+                if v.chars().any(char::is_control) {
+                    return Err("`name` must not contain control characters".to_string());
+                }
                 let trimmed = v.trim();
-                if trimmed.chars().count() > MAX_SENDER_CHARS {
+                if trimmed.encode_utf16().count() > MAX_SENDER_CHARS {
                     return Err("`name` exceeds 80 characters".to_string());
                 }
                 name = (!trimmed.is_empty()).then(|| trimmed.to_string());

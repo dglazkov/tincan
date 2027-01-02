@@ -38,7 +38,7 @@ const USAGE: &str = include_str!("../usage.json");
 const PRODUCTS: &str = include_str!("../products.json");
 
 /// The repository's name, which no release log may have in it.
-const REPOSITORY: &str = "app";
+const REPOSITORY: &str = "tincan";
 
 /// Interval between background sweeps of expired channels, sandbox passes, and idle waiters.
 const BACKGROUND_SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
